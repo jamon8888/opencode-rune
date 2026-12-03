@@ -43,6 +43,16 @@ Application code only. This repo has no automated tests of any kind, and none ge
 - Fast local loop & profiles: `scripts/dev-fast.sh` / `pwsh scripts/dev-fast.ps1` with Psychoscript JS `--plugin-hot` (see [`docs/fast-builds.md`](docs/fast-builds.md)); macOS `.app` install via `apps/desktop/scripts/dev.sh` (`apps/desktop/scripts/bundle.sh` / `scripts/mac-app`).
 - Convention: keep personal paths (`/Users/<real-name>`), tailnet hostnames (`*.ts.net`, except `*.example.ts.net`), real session IDs, and credentials out of code, scripts, and commits.
 
+## Agent workflow
+
+- **Map first:** read [`docs/CODEMAP.md`](docs/CODEMAP.md) for the current repository shape. Use Basemind for symbol, caller, and document lookup before broad source reads; check `basemind status` when results are empty or stale, then use `basemind rescan <path>` for changed paths or `basemind scan` for an empty/degraded index. Refresh the map with `codemap generate --root .` after the index is ready.
+- **Long scans:** use `basemind status --root . --json` to track `scan_progress` and `queued_scan`. A `rescanning` notice means existing results remain usable but may be momentarily stale; verify with a symbol query. Config changes apply on the next scan, not to extraction already in flight. Put low-signal documents and images in `[documents].exclude` when they should stay in the workspace scan; reserve `[scan].exclude` for files Basemind should skip entirely.
+- **Basemind process model:** use the shared user-level daemon; pass `--root` for each repo or worktree instead of starting a daemon per worktree. `orca.yaml` scans the new root and generates its CODEMAP before agent startup. Check `basemind comms doctor --probe` when scans or daemon counts look wrong.
+- **Orca codemap:** `orca.yaml` waits for Basemind and generates `docs/CODEMAP.md` before a new worktree's agent starts. The VPS also runs the enabled `Refresh CODEMAP (fleet)` Orca automation every 15 minutes across Orca roots; inspect `orca automations list --json` before adding another scheduler.
+- **Upstream fork sync:** [`.github/workflows/sync-upstream.yml`](.github/workflows/sync-upstream.yml) checks `anomalyco/opencode-rune` every six hours, opens review PRs from upstream `dev` into available `dev` and `integration` branches, and mirrors release tags/notes while linking binaries upstream. Merge PRs to apply code; target branches are never force-updated. On a new fork, enable the scheduled workflow and allow Actions to create PRs.
+- **Compact shell output:** the Codex RTK hook is configured in `.codex/hooks.json`. Follow [`RTK.md`](RTK.md) when a command is condensed; use `rtk bypass <command>` only when the condensed result is unusable.
+- **Engineering skills:** use [`docs/agents/issue-tracker.md`](docs/agents/issue-tracker.md) for GitHub Issues and Wayfinder on the fork, [`docs/agents/triage-labels.md`](docs/agents/triage-labels.md) for triage labels, and [`GLOSSARY-MAP.md`](GLOSSARY-MAP.md) to find relevant domain docs.
+
 ## Official app
 
 The official OpenCode desktop app (`https://github.com/anomalyco/opencode`, mostly `packages/app`, `packages/ui`, and `packages/desktop`) is the reference for behaviour.
@@ -61,3 +71,5 @@ No implicit state machines. Any behaviour with modes or phases is an explicit st
   - Timers and async completions arrive as events.
 - **Official machines:** when the official app has a `*-machine.ts` for the same behaviour, match its states and transitions following the rule above.
 - **Touched code:** if you touch code that contains an implicit state machine, convert it in the same change.
+
+@RTK.md

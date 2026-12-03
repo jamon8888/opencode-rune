@@ -1,0 +1,5 @@
+"$schema" = "v1"
+
+[documents]
+# OCR of screenshots and icons adds little to code search; PGO traces are generated noise.
+exclude = ["**/*.png", "apps/desktop/pgo/startup-order*.txt"]
