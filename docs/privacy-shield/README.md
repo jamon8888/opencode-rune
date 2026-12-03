@@ -19,3 +19,11 @@ Checked against this repository's plugin contract and the Hacienda Engine checko
 - The package README calls the PRD v2.0, while the included PRD PDF identifies itself as v1.0.
 
 These are findings for planning, not acceptance of the package's security claims. The `Privacy Shield local` Wayfinder map tracks the decisions and evidence needed before implementation.
+
+## Server-side integration boundary
+
+The desktop plugin contract above is not the provider-send boundary. Rune launches or connects to a separate `opencode serve --service` CLI; provider requests leave from that server. A Rust desktop feature or composer command cannot guarantee that an external or remote server pseudonymizes its requests.
+
+The current OpenCode server plugin docs already describe `http.request` for native HTTP provider requests and `experimental.ws.send` for outbound WebSocket frames. They cover the documented session request kinds `primary`, `compaction`, `title`, and `generate`. The WebSocket hook remains experimental. See [Effect plugin session hooks](https://github.com/anomalyco/opencode/blob/dev/services/site/src/docs/content/build/plugins/effect.mdx) and [their event types](https://github.com/anomalyco/opencode/blob/dev/packages/plugin/src/effect/session.ts).
+
+These hooks are a candidate seam for a server-side Hacienda adapter; they do not by themselves guarantee privacy. The server must ensure the adapter is loaded and cannot be silently disabled, fail closed when redaction fails, and refuse content or transports it cannot inspect. Rune must only claim protection when the connected server reports an enforceable privacy capability. The Rune fork's existing upstream sync tracks `anomalyco/opencode-rune`; it does not update the separate `anomalyco/opencode` server.
