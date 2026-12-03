@@ -1,8 +1,6 @@
 name: Sync upstream dev and releases
 
 on:
-  push:
-    branches: [dev]
   schedule:
     - cron: "17 */6 * * *"
   workflow_dispatch: {}
