@@ -1,11 +1,11 @@
 name: Sync upstream dev and releases
 
-on:
+"on":
   push:
     branches: [dev]
   schedule:
     - cron: "17 */6 * * *"
-  workflow_dispatch: {}
+  workflow_dispatch:
 
 permissions:
   contents: write
