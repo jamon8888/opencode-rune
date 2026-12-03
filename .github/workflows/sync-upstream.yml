@@ -1,11 +1,11 @@
 name: Sync upstream dev and releases
 
-"on":
+on:
   push:
     branches: [dev]
   schedule:
     - cron: "17 */6 * * *"
-  workflow_dispatch:
+  workflow_dispatch: {}
 
 permissions:
   contents: write
@@ -73,13 +73,11 @@ jobs:
             url=$(jq -r .html_url <<< "$release")
             notes=$(jq -r '.body // ""' <<< "$release")
             prerelease=$(jq -r .prerelease <<< "$release")
+            body=$(printf '%s\n\nUpstream release: %s\nRelease binaries remain hosted by upstream and are not duplicated in this fork.' "$notes" "$url")
             jq -n \
               --arg tag_name "$tag" \
               --arg name "$name" \
-              --arg body "$notes
-
-Upstream release: $url
-Release binaries remain hosted by upstream and are not duplicated in this fork." \
+              --arg body "$body" \
               --argjson prerelease "$prerelease" \
               '{tag_name: $tag_name, name: $name, body: $body, draft: false, prerelease: $prerelease}' \
               | gh api --method POST "repos/$GITHUB_REPOSITORY/releases" --input -
