@@ -1,4 +1,4 @@
-<!-- codemap:fingerprint:f5df20bdb5f35fdbde95057823b941dbb3e92ee424cd291b5d3121812d0da1a2 -->
+<!-- codemap:fingerprint:6568e602de6db0f65f074832b337b6515a054a5054e2d61766c125e000b9d6e3 -->
 # Code map — integration
 
 > **Generated file.** Rebuilt from the working tree and the basemind index by
@@ -17,7 +17,7 @@
 ## Repository at a glance
 
 - **Files:** 1810 · **Lines:** 526410 · **Bytes:** 21778746
-- **Working tree:** 0 non-clean path(s)
+- **Working tree:** 1 non-clean path(s)
 - **HTTP routes:** 0 across 0 files ()
 
 ### Languages
@@ -113,6 +113,7 @@
 
 ### Recent commits (top 10)
 
+- `d5380da5c7b5` docs: refresh code map
 - `736d981fa73e` docs: document Codex OAuth gateway feasibility
 - `1311f77779ee` docs: update privacy provider probe evidence
 - `67e503530ed1` docs: record relay failure-path evidence
@@ -122,4 +123,3 @@
 - `737284fd1fbf` docs: record Codex and Claude Hacienda relay probe
 - `38b53372dccc` docs: record passing per-message Hacienda relay
 - `57b0769f8b80` spike: verify stable Hacienda pseudonyms
-- `4e8cdcd9f592` spike: redact each CLI message with Hacienda
