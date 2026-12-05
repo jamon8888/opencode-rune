@@ -34,3 +34,17 @@ OPENCODE_BIN="$(command -v opencode)" bash prototypes/privacy-egress-gate/run-ne
 The CLI runs on a Podman internal network shared only with the relay. A separate internal network connects the relay to the fake provider. The CLI probe cannot reach the provider's address or the public network; OpenCode sends two requests to the relay; the relay replaces the synthetic canary; the provider records two pseudonymized requests and zero raw canaries. The script removes its containers, networks, and temporary files.
 
 This demonstrates a Linux network topology where provider traffic can traverse a separate relay without a shared HMAC key. It is still only a synthetic marker replacement in the relay, not Hacienda redaction or coverage of all provider/request paths. The provider is another local container, so this does not prove live external egress through the relay. Rune launch, OAuth, CLI tools/MCP, files, WebSocket/stateless generation, host IPC, other OSes, and real PII remain unverified. Do not use matter data.
+
+## Hacienda relay with Codex and Claude Code
+
+For a Linux synthetic-only protocol smoke, provide the Hacienda candidate binary and cached GLiNER2 model:
+
+```sh
+HACIENDA_BIN=/path/to/hacienda \
+HACIENDA_MODEL_DIR=/path/to/gliner2-pii \
+bash prototypes/privacy-egress-gate/run-cli-hacienda-split.sh
+```
+
+The runner uses isolated Podman internal networks, an Ubuntu 24.04 container for the Hacienda binary, and Node 22 containers for Codex CLI 0.173.0 and Claude Code 2.1.330. Each CLI gets an empty temporary home/config and a synthetic key. The relay is its only network route; Hacienda and the fake provider are on a separate internal network. The fake provider rejects and counts the synthetic raw PII canaries. Expected audit: two transformed requests (Responses and Messages), no redaction errors, zero raw provider canaries, and pseudonym tokens at the provider. All containers, networks, temporary credentials and files are removed on exit.
+
+This proves only that these CLI versions can send one short synthetic text request through a local Hacienda redaction relay to local fake providers. No OAuth, real provider, Rune UI/supervisor, tool/MCP calls, file/image inputs, auxiliary APIs, actual client data, or non-Linux platform is exercised. Long individual messages can still exceed GLiNER2's token limit; see Hacienda issue #203. Never point this probe at client data or a live provider.
