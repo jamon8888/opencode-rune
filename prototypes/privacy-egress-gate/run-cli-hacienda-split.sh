@@ -100,7 +100,19 @@ TOML
 mkdir -p "$tmp/codex-home"
 run_client codex codex "$codex_dir" /opt/codex codex
 run_client claude claude "$claude_dir" /opt/claude claude
+relay_post() {
+  local body=$1
+  "$runtime" run --rm --network "$agent_net" -e "RELAY_URL=http://$relay_ip:8080" -e "BODY=$body" --entrypoint node "$image" -e \
+    'fetch(process.env.RELAY_URL+"/v1/messages",{method:"POST",headers:{"content-type":"application/json"},body:process.env.BODY}).then(async r=>{process.stdout.write(String(r.status));if(r.status!==502)process.exitCode=1},()=>process.exit(1))'
+}
+unsupported_status=$(relay_post '{"model":"probe","messages":[{"role":"user","content":"synthetic"}],"metadata":"Jean Dupont"}')
+printf 'unsupported_canary_status=%s\n' "$unsupported_status"
+test "$unsupported_status" = 502
+"$runtime" stop "$hacienda" >/dev/null
+offline_status=$(relay_post '{"model":"probe","messages":[{"role":"user","content":"Jean Dupont, jean.dupont@example.test, +33 6 12 34 56 78"}]}')
+printf 'hacienda_offline_status=%s\n' "$offline_status"
+test "$offline_status" = 502
 relay_audit=$("$runtime" exec "$relay" node -e 'fetch("http://127.0.0.1:8080/audit").then(r=>r.json()).then(x=>process.stdout.write(JSON.stringify(x)))')
 provider_audit=$("$runtime" exec "$provider" node -e 'fetch("http://127.0.0.1:8182/audit").then(r=>r.json()).then(x=>process.stdout.write(JSON.stringify(x)))')
 printf 'relay=%s\nprovider=%s\n' "$relay_audit" "$provider_audit"
-node -e 'const r=JSON.parse(process.argv[1]),p=JSON.parse(process.argv[2]); if(r.requests<2||r.rawAtRelay<2||r.transformed<2||r.redactionErrors||r.providerErrors||r.protocols.responses<1||r.protocols.messages<1||p.requests<2||p.rawCanaries||p.pseudonymTokens<6||p.protocols.responses<1||p.protocols.messages<1) process.exit(1)' "$relay_audit" "$provider_audit"
+node -e 'const r=JSON.parse(process.argv[1]),p=JSON.parse(process.argv[2]); if(r.requests!==4||r.rawAtRelay!==4||r.transformed!==2||r.redactionErrors!==2||r.providerErrors||r.protocols.responses<1||r.protocols.messages<3||p.requests!==2||p.rawCanaries||p.pseudonymTokens<6||p.protocols.responses!==1||p.protocols.messages!==1) process.exit(1)' "$relay_audit" "$provider_audit"
