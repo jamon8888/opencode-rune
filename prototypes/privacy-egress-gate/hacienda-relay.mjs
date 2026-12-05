@@ -6,15 +6,7 @@ const state = { requests: 0, transformed: 0, rawAtRelay: 0, haciendaCalls: 0, ha
 let redactionTail = Promise.resolve()
 const containsRaw = (value) => raw.some((item) => value.includes(item))
 
-const redactMessages = async (messages) => {
-  if (!Array.isArray(messages) || messages.some((message) =>
-    !message || typeof message !== "object" || Array.isArray(message) ||
-    typeof message.content !== "string" || Object.keys(message).some((key) => !["role", "content"].includes(key)))) {
-    const error = new Error("unsupported request shape")
-    error.code = "unsupported-request-shape"
-    throw error
-  }
-  const text = JSON.stringify(messages)
+const redactText = async (text) => {
   state.haciendaCalls++
   const response = await fetch(`${process.env.HACIENDA_URL}/v1/pii/redact`, {
     method: "POST",
@@ -40,15 +32,22 @@ const redactMessages = async (messages) => {
     error.code = "synthetic-canary-remained"
     throw error
   }
-  try {
-    const parsed = JSON.parse(result.redacted_text)
-    if (!Array.isArray(parsed)) throw new Error()
-    return parsed
-  } catch {
-    const error = new Error("Hacienda response did not preserve the message JSON")
-    error.code = "redacted-messages-invalid-json"
+  return result.redacted_text
+}
+
+const redactMessages = async (messages) => {
+  if (!Array.isArray(messages) || messages.some((message) =>
+    !message || typeof message !== "object" || Array.isArray(message) ||
+    typeof message.content !== "string" || Object.keys(message).some((key) => !["role", "content"].includes(key)))) {
+    const error = new Error("unsupported request shape")
+    error.code = "unsupported-request-shape"
     throw error
   }
+  const sanitized = []
+  for (const message of messages) {
+    sanitized.push({ ...message, content: message.content ? await redactText(message.content) : message.content })
+  }
+  return sanitized
 }
 
 const server = http.createServer(async (req, res) => {
