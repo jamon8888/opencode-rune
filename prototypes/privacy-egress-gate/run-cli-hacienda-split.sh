@@ -21,6 +21,7 @@ provider_local="privacy-cli-local-provider-$suffix"
 hacienda_proxy="privacy-cli-hacienda-proxy-$suffix"
 hacienda="privacy-cli-hacienda-$suffix"
 token=synthetic-hacienda-probe-token
+reveal_token=synthetic-hacienda-reveal-token
 cleanup() {
   local code=$?
   if [[ $code -ne 0 ]]; then
@@ -33,9 +34,9 @@ cleanup() {
 }
 trap cleanup EXIT
 test -x "$hacienda_bin" && test -f "$model_dir/model.safetensors"
-cp "$root/cli-hacienda-relay.mjs" "$root/cli-hacienda-provider.mjs" "$root/hacienda-loopback-proxy.mjs" "$tmp/"
+cp "$root/cli-hacienda-relay.mjs" "$root/cli-hacienda-provider.mjs" "$root/hacienda-loopback-proxy.mjs" "$root/hacienda-roundtrip-probe.mjs" "$tmp/"
 cat > "$tmp/hacienda.json" <<JSON
-{"auth":{"enabled":true,"resolver":"memory","static_tokens":[{"id":"probe","token":"$token","principal_id":"probe","capabilities":["documents:process"]}]},"pii":{"redaction":{"mode":"pseudonymize","key_id":"k1"},"model":{"enabled":true,"model_dir":"/models","model_id":"fastino/gliner2-privacy-filter-PII-multi"}}}
+{"auth":{"enabled":true,"resolver":"memory","static_tokens":[{"id":"probe","token":"$token","principal_id":"probe","capabilities":["documents:process"]},{"id":"reveal-probe","token":"$reveal_token","principal_id":"probe","capabilities":["documents:process","pii:reveal"]}]},"pii":{"redaction":{"mode":"pseudonymize","key_id":"k1"},"model":{"enabled":true,"model_dir":"/models","model_id":"fastino/gliner2-privacy-filter-PII-multi"}}}
 JSON
 "$runtime" network create --internal "$agent_net" >/dev/null
 "$runtime" network create --internal "$provider_net" >/dev/null
@@ -49,7 +50,7 @@ key=$(printf '07%.0s' {1..64})
   --entrypoint /usr/local/bin/hacienda "$hacienda_image" serve --config /probe/hacienda.json --bind 127.0.0.1:18787 >/dev/null
 hacienda_ip=$("$runtime" inspect --format "{{(index .NetworkSettings.Networks \"$provider_net\").IPAddress}}" "$hacienda")
 "$runtime" run -d --name "$provider_local" --network "container:$hacienda" \
-  -e PORT=8183 -e PROVIDER_BIND=127.0.0.1 -v "$tmp/cli-hacienda-provider.mjs:/probe/provider.mjs:ro" \
+  -e PORT=8183 -e PROVIDER_BIND=127.0.0.1 -v "$tmp/cli-hacienda-provider.mjs:/probe/provider.mjs:ro" -v "$tmp/hacienda-roundtrip-probe.mjs:/probe/roundtrip.mjs:ro" \
   --entrypoint node "$image" /probe/provider.mjs >/dev/null
 "$runtime" run -d --name "$hacienda_proxy" --network "container:$hacienda" -v "$tmp/hacienda-loopback-proxy.mjs:/probe/proxy.mjs:ro" --entrypoint node "$image" /probe/proxy.mjs >/dev/null
 ready=false
@@ -124,6 +125,9 @@ if [[ ${CODEX_ONLY:-0} == 1 ]]; then
 else
   run_client claude-native claude "$claude_dir" /opt/claude claude
 fi
+roundtrip=$("$runtime" exec -e "PROCESS_TOKEN=$token" -e "REVEAL_TOKEN=$reveal_token" "$provider_local" node /probe/roundtrip.mjs)
+printf 'hacienda_pseudonym_roundtrip=%s\n' "$roundtrip"
+case "$roundtrip" in 'stable_alias=1 relay_reveal_denied=1 local_reveal=1 exact_case_preserved='[01]' raw_output_suppressed=1') ;; *) exit 1 ;; esac
 relay_post() {
   local body=$1
   "$runtime" run --rm --network "$agent_net" -e "RELAY_URL=http://$relay_ip:8080" -e "BODY=$body" --entrypoint node "$image" -e \
