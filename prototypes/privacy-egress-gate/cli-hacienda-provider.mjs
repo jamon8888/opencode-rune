@@ -1,34 +1,38 @@
 import http from "node:http"
+import { createHash } from "node:crypto"
 
 const raw = ["Jean Dupont", "jean.dupont@example.test", "+33 6 12 34 56 78"]
-const state = { requests: 0, rawCanaries: 0, pseudonymTokens: 0, protocols: {}, authBearer: 0, accountId: 0, gatewayToken: 0 }
+const state = { requests: 0, rawCanaries: 0, pseudonymTokens: 0, protocols: {}, authBearer: 0, accountId: 0, gatewayToken: 0, pseudonymizedRequests: 0, contextAliasPreserved: 0 }
 const sendEvent = (res, event, data) => res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`)
 
-function streamResponse(path, res) {
+function streamResponse(path, res, answer = "OK") {
   if (path.endsWith("/responses")) {
     const response = { id: "resp-probe", object: "response", status: "in_progress", output: [] }
     const item = { id: "msg-probe", type: "message", role: "assistant", content: [] }
     sendEvent(res, "response.created", { type: "response.created", response })
     sendEvent(res, "response.output_item.added", { type: "response.output_item.added", output_index: 0, item })
     sendEvent(res, "response.content_part.added", { type: "response.content_part.added", item_id: item.id, output_index: 0, content_index: 0, part: { type: "output_text", text: "" } })
-    sendEvent(res, "response.output_text.delta", { type: "response.output_text.delta", item_id: item.id, output_index: 0, content_index: 0, delta: "OK" })
-    sendEvent(res, "response.output_text.done", { type: "response.output_text.done", item_id: item.id, output_index: 0, content_index: 0, text: "OK" })
-    sendEvent(res, "response.content_part.done", { type: "response.content_part.done", item_id: item.id, output_index: 0, content_index: 0, part: { type: "output_text", text: "OK" } })
-    sendEvent(res, "response.output_item.done", { type: "response.output_item.done", output_index: 0, item: { ...item, content: [{ type: "output_text", text: "OK", annotations: [] }] } })
-    sendEvent(res, "response.completed", { type: "response.completed", response: { ...response, status: "completed", output: [{ ...item, content: [{ type: "output_text", text: "OK", annotations: [] }] }] } })
+    sendEvent(res, "response.output_text.delta", { type: "response.output_text.delta", item_id: item.id, output_index: 0, content_index: 0, delta: answer })
+    sendEvent(res, "response.output_text.done", { type: "response.output_text.done", item_id: item.id, output_index: 0, content_index: 0, text: answer })
+    sendEvent(res, "response.content_part.done", { type: "response.content_part.done", item_id: item.id, output_index: 0, content_index: 0, part: { type: "output_text", text: answer } })
+    sendEvent(res, "response.output_item.done", { type: "response.output_item.done", output_index: 0, item: { ...item, content: [{ type: "output_text", text: answer, annotations: [] }] } })
+    sendEvent(res, "response.completed", { type: "response.completed", response: { ...response, status: "completed", output: [{ ...item, content: [{ type: "output_text", text: answer, annotations: [] }] }] } })
     return
   }
   const id = "msg_probe"
   sendEvent(res, "message_start", { type: "message_start", message: { id, type: "message", role: "assistant", model: "claude-sonnet-5-5", content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 1, output_tokens: 0 } } })
   sendEvent(res, "content_block_start", { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } })
-  sendEvent(res, "content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "OK" } })
+  sendEvent(res, "content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: answer } })
   sendEvent(res, "content_block_stop", { type: "content_block_stop", index: 0 })
   sendEvent(res, "message_delta", { type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 1 } })
   sendEvent(res, "message_stop", { type: "message_stop" })
 }
 
 http.createServer(async (req, res) => {
-  if (req.url === "/audit") return res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(state))
+  if (req.url === "/audit") {
+    const { firstAliasHash, ...audit } = state
+    return res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(audit))
+  }
   const chunks = []
   for await (const chunk of req) chunks.push(chunk)
   const body = Buffer.concat(chunks).toString()
@@ -39,9 +43,14 @@ http.createServer(async (req, res) => {
   const protocol = req.url.endsWith("/responses") ? "responses" : "messages"
   state.protocols[protocol] = (state.protocols[protocol] || 0) + 1
   state.rawCanaries += raw.filter((item) => body.includes(item)).length
-  state.pseudonymTokens += (body.match(/\[(?:PERSON|FULLNAME|EMAIL|PHONE):k1:[A-Z2-7]+\]/g) || []).length
+  const aliases = body.match(/\[(?:PERSON|FULLNAME|EMAIL|PHONE):k1:[A-Z2-7]+\]/g) || []
+  state.pseudonymTokens += aliases.length
+  if (aliases.length) state.pseudonymizedRequests++
+  const fingerprint = (alias) => createHash("sha256").update(alias).digest("hex")
+  if (state.requests === 1 && aliases[0]) state.firstAliasHash = fingerprint(aliases[0])
+  if (state.requests > 1 && state.firstAliasHash && aliases.some((alias) => fingerprint(alias) === state.firstAliasHash)) state.contextAliasPreserved++
   if (raw.some((item) => body.includes(item))) return res.writeHead(403).end("raw canary received")
   res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" })
-  streamResponse(new URL(req.url, "http://provider").pathname, res)
+  streamResponse(new URL(req.url, "http://provider").pathname, res, aliases[0] || "OK")
   res.end()
 }).listen(Number(process.env.PORT) || 8182, process.env.PROVIDER_BIND || "0.0.0.0")
