@@ -1,4 +1,4 @@
-<!-- codemap:fingerprint:58ba1c91f8f2ade2d19d08378577229e5066b36e2c897a9ef328c7bdb817c31d -->
+<!-- codemap:fingerprint:8f3f82e910ae572bc905a24009c5f6137212790f266704a66c70bc6d8c5bf28c -->
 # Code map — integration
 
 > **Generated file.** Rebuilt from the working tree and the basemind index by
@@ -17,7 +17,7 @@
 ## Repository at a glance
 
 - **Files:** 1810 · **Lines:** 526410 · **Bytes:** 21778746
-- **Working tree:** 0 non-clean path(s)
+- **Working tree:** 1 non-clean path(s)
 - **HTTP routes:** 0 across 0 files ()
 
 ### Languages
@@ -113,6 +113,7 @@
 
 ### Recent commits (top 10)
 
+- `6a7083382e93` docs: refresh code map
 - `a5b96d292625` docs: record synthetic OAuth Hacienda PII probe
 - `f5981077603f` docs: refresh code map
 - `386c80d3ca78` docs: clarify Codex credential transit boundary
@@ -122,4 +123,3 @@
 - `42c29ed1d86f` docs: record Codex synthetic OAuth forwarding proof
 - `d41b543415f8` docs: correct Codex OAuth probe conclusion
 - `88424c0b069f` docs: refresh code map
-- `c5df8b064dcc` docs: qualify Codex OAuth route runtime evidence
