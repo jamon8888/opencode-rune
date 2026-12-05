@@ -1,4 +1,4 @@
-<!-- codemap:fingerprint:3cfbd39a1c6bf1c864f124603fbbe069280cfa81725ac0785f04ba6b30a808e4 -->
+<!-- codemap:fingerprint:bbae53c581d4763286dbd722f9317f7deaecc4485a40afd9f17d65c3b7a2abf0 -->
 # Code map — integration
 
 > **Generated file.** Rebuilt from the working tree and the basemind index by
@@ -113,6 +113,8 @@
 
 ### Recent commits (top 10)
 
+- `93b86adf4629` docs: update Codex egress gate evidence
+- `26e96a7a051f` docs: refresh code map
 - `42c29ed1d86f` docs: record Codex synthetic OAuth forwarding proof
 - `d41b543415f8` docs: correct Codex OAuth probe conclusion
 - `88424c0b069f` docs: refresh code map
@@ -121,5 +123,3 @@
 - `736d981fa73e` docs: document Codex OAuth gateway feasibility
 - `1311f77779ee` docs: update privacy provider probe evidence
 - `67e503530ed1` docs: record relay failure-path evidence
-- `a6875c419eff` docs: refresh clean working tree codemap
-- `5c9fe4e99e14` docs: record Codex and Claude relay stream proof
