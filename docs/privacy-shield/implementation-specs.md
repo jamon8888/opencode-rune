@@ -30,6 +30,7 @@ Open each ticket only when its dependencies are satisfied. Keep provider and pla
 
 - Sync, async job storage/result, version DTOs, and nested structured extraction responses contain no original entity spans or extracted text outside the explicit pseudonymized content field.
 - Protected routes refuse before extraction when pseudonymization, loaded NER, or required OCR capability is unavailable; PDFs/images fail closed unless both Tesseract build support and enabled runtime configuration are present.
+- OCR preflight sniffs submitted bytes; a client-declared MIME cannot route PDF/image bytes through a non-OCR extractor. A generic octet-stream declaration is accepted only when content detection identifies a supported format and the matching capability is active.
 - Tests exercise response serialization with synthetic canaries, including nested OCR page hierarchy; existing API unit and integration suites pass.
 - Migration `0012` is applied to disposable legacy fixtures. A documented audit/purge procedure exists for legacy `document_versions.content`, which the migration cannot classify as raw versus pseudonymized.
 - OCR languages shipped by supported packages are listed and verified; unsupported/missing language data fails closed with a content-free error.
