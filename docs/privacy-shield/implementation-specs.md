@@ -105,6 +105,8 @@ Open bounded tickets once their scope and dependencies are reviewed, even when a
 **Part of:** Wayfinder #2, gate M3
 **Depends on:** PS-3; a documented Codex route that does not violate the chosen token-ownership policy. M0 approval is required before testing with an actual account or real data; fake-provider work may use synthetic data before then.
 
+**Codex auth-path feasibility (2026-12-05; source/config inspection only):** the official Codex provider selects first-party ChatGPT OAuth when `requires_openai_auth = true` and `env_key`, `experimental_bearer_token`, `auth`, and `aws` are absent ([provider auth predicate](https://github.com/openai/codex/blob/main/codex-rs/model-provider/src/provider.rs)). The Hacienda candidate's Codex installer follows that shape while putting its separate local gateway token in `env_http_headers`, leaving `Authorization` for Codex's ChatGPT credential and `ChatGPT-Account-ID` for the client. This is a plausible supported route, not runtime proof or supplier approval. Do not inspect, capture, persist, or transmit a real account token until M0 explicitly authorizes the exact route; the current fake-provider smoke used only a synthetic API key.
+
 **Acceptance criteria**
 
 - Rune-managed Codex sessions use exactly one approved OAuth/BYOK flow; no undocumented extraction or persistence of CLI credentials occurs.
