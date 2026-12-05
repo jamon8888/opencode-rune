@@ -1,4 +1,4 @@
-<!-- codemap:fingerprint:a10c4af762598c8483092c3caf58676b7d55686ed1266629721977d673a3d23e -->
+<!-- codemap:fingerprint:1bafe53e31281adfda16071a73ceeed0fa0cc17e8d831e1f3f05a507b8152aba -->
 # Code map — integration
 
 > **Generated file.** Rebuilt from the working tree and the basemind index by
@@ -17,7 +17,7 @@
 ## Repository at a glance
 
 - **Files:** 1810 · **Lines:** 526410 · **Bytes:** 21778746
-- **Working tree:** 1 non-clean path(s)
+- **Working tree:** 0 non-clean path(s)
 - **HTTP routes:** 0 across 0 files ()
 
 ### Languages
@@ -113,6 +113,7 @@
 
 ### Recent commits (top 10)
 
+- `5c9fe4e99e14` docs: record Codex and Claude relay stream proof
 - `552842669741` docs: refresh generated codemap
 - `737284fd1fbf` docs: record Codex and Claude Hacienda relay probe
 - `38b53372dccc` docs: record passing per-message Hacienda relay
@@ -122,4 +123,3 @@
 - `12594dfd887c` docs: record full-payload redaction failure
 - `e2d4ab222759` spike: route CLI through Hacienda redaction relay
 - `8debe94ed9ab` docs: record Hacienda relay probe outcome
-- `153aa8078f72` docs: record split-network relay evidence
