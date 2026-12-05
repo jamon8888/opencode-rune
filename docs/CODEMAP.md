@@ -1,4 +1,4 @@
-<!-- codemap:fingerprint:afad8d9e534e4e4933ab89046ce28f6b11d3223e5314dff47d5fcdf76405e9d5 -->
+<!-- codemap:fingerprint:21407707950e1e78116c6cfb9cea8cb8edb997de8ed46c05eda0df23a8374ae1 -->
 # Code map — integration
 
 > **Generated file.** Rebuilt from the working tree and the basemind index by
@@ -113,6 +113,7 @@
 
 ### Recent commits (top 10)
 
+- `551f90d8a879` docs: record Codex tool result mediation
 - `d343546a6ba3` docs: record Codex media egress refusal
 - `b9c4d551f5e0` docs: refresh code map
 - `c14432c8a951` docs: record Codex resumed-session continuity probe
@@ -122,4 +123,3 @@
 - `f5981077603f` docs: refresh code map
 - `386c80d3ca78` docs: clarify Codex credential transit boundary
 - `8d73445da09a` docs: refresh code map
-- `93b86adf4629` docs: update Codex egress gate evidence
