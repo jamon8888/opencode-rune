@@ -122,6 +122,8 @@ Open bounded tickets once their scope and dependencies are reviewed, even when a
 
 **Prior auth-only probe (2026-12-05):** Codex recognized a fabricated ChatGPT login and forwarded Bearer, account ID, and the gateway token to a local fake custom provider. Do not interpret that as permission for Hacienda to receive OAuth credentials; see the transit caveat above.
 
+**Rune-managed launch blocker (2026-12-06; source audit):** no safe Rune-managed Codex CLI path was found to exercise. The desktop's `ensure_service` resolves and launches Rune's own `opencode serve --service` process (`apps/desktop/src/workspace/servers/sidecar/mod.rs::ensure_service`; `sidecar/service.rs`), not Codex CLI; `spawn_detached` only clears/rebuilds the service environment and detaches the process (`sidecar/process.rs`). The existing Codex relay probes launch Codex directly inside Podman, so they do not close the Rune-managed gap. The next prerequisite is an approved, explicit Rune-to-supervisor launch seam that binds the managed session to the confined Codex process and exposes a fail-closed readiness/capability check; then rerun the synthetic Codex prompt/tool cycle through that launch and capture every fake-provider body plus Hacienda-offline and uninspectable-payload refusals. Until then, PS-4's Rune-managed launch and egress criteria remain unverified; do not label a Rune session protected.
+
 **Acceptance criteria**
 
 - Rune-managed Codex sessions use exactly one approved OAuth/BYOK flow; no undocumented extraction or persistence of CLI credentials occurs.
