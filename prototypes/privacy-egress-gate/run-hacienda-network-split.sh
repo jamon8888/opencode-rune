@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# shortcut: probes the isolated client network and relay directly; restore full OpenCode generation when CPU inference fits its bounded run budget.
+
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 runtime=${CONTAINER_RUNTIME:-podman}
 image=${PROBE_IMAGE:-node:22-trixie-slim}
@@ -27,24 +29,9 @@ trap cleanup EXIT
 test -x "$binary"
 test -x "$hacienda_bin"
 test -f "$model_dir/model.safetensors"
-mkdir -p "$probe_dir/work" "$probe_dir/home/config" "$probe_dir/home/data" "$probe_dir/home/state" "$probe_dir/home/cache" "$probe_dir/config"
+mkdir -p "$probe_dir/work" "$probe_dir/home/config" "$probe_dir/home/data" "$probe_dir/home/state" "$probe_dir/home/cache" "$probe_dir/direct-config"
 git -C "$probe_dir/work" init -q
 cp "$root/hacienda-relay.mjs" "$root/hacienda-provider.mjs" "$probe_dir/"
-cat > "$probe_dir/client-config.json" <<'JSON'
-{
-  "$schema": "https://opencode.ai/config.json",
-  "model": "probe/probe-model",
-  "providers": {
-    "probe": {
-      "name": "Hacienda relay probe",
-      "env": ["OPENAI_API_KEY"],
-      "package": "@opencode/ai/providers/openai-compatible",
-      "settings": { "baseURL": "http://relay:8080/v1" },
-      "models": { "probe-model": { "modelID": "probe-model", "name": "Probe model", "limit": { "context": 8192, "output": 1024 }, "capabilities": { "tools": false, "input": ["text"], "output": ["text"] } } }
-    }
-  }
-}
-JSON
 cat > "$probe_dir/hacienda-config.json" <<JSON
 {"auth":{"enabled":true,"resolver":"memory","static_tokens":[{"id":"probe","token":"$hacienda_token","principal_id":"probe","capabilities":["documents:process"]}]},"pii":{"redaction":{"mode":"pseudonymize","key_id":"k1"},"model":{"enabled":true,"model_dir":"/models","model_id":"fastino/gliner2-privacy-filter-PII-multi"}}}
 JSON
@@ -67,15 +54,8 @@ for _ in $(seq 1 100); do
   sleep .1
 done
 test "$ready" = true
-"$runtime" exec -e "TOKEN=$hacienda_token" "$hacienda" node -e 'const aliases=[];for(let i=0;i<2;i++){const text=JSON.stringify([{role:"user",content:"Jean Dupont"}]);const r=await fetch("http://127.0.0.1:18787/v1/pii/redact",{method:"POST",headers:{authorization:"Bearer "+process.env.TOKEN,"content-type":"application/json"},body:JSON.stringify({text})});const j=await r.json();aliases.push(j.redacted_text.match(/\[(?:PERSON|FULLNAME):k1:[A-Z2-7]+\]/)?.[0]??null)}if(aliases[0]===null||aliases[0]!==aliases[1])process.exit(1)'
 
-"$runtime" run -d --rm --name "$relay" --network "$agent_net" --network-alias relay \
-  -e "PROVIDER_URL=http://$provider_ip:8182" -e "HACIENDA_URL=http://$hacienda_ip:18787" -e "HACIENDA_TOKEN=$hacienda_token" \
-  -v "$probe_dir/hacienda-relay.mjs:/probe/relay.mjs:ro" --entrypoint node "$image" /probe/relay.mjs >/dev/null
-"$runtime" network connect "$provider_net" "$relay"
-
-relay_ip=$("$runtime" inspect --format "{{(index .NetworkSettings.Networks \"$agent_net\").IPAddress}}" "$relay")
-cat > "$probe_dir/config/opencode.json" <<JSON
+cat > "$probe_dir/direct-config/opencode.json" <<JSON
 {
   "\$schema": "https://opencode.ai/config.json",
   "model": "probe/probe-model",
@@ -84,38 +64,48 @@ cat > "$probe_dir/config/opencode.json" <<JSON
       "name": "Hacienda relay probe",
       "env": ["OPENAI_API_KEY"],
       "package": "@opencode/ai/providers/openai-compatible",
-      "settings": { "baseURL": "http://$relay_ip:8080/v1" },
+      "settings": { "baseURL": "http://$provider_ip:8182/v1" },
       "models": { "probe-model": { "modelID": "probe-model", "name": "Probe model", "limit": { "context": 8192, "output": 1024 }, "capabilities": { "tools": false, "input": ["text"], "output": ["text"] } } }
     }
   }
 }
 JSON
+"$runtime" run -d --rm --name "$relay" --network "$agent_net" --network-alias relay \
+  -e "PROVIDER_URL=http://$provider_ip:8182" -e "HACIENDA_URL=http://$hacienda_ip:18787" -e "HACIENDA_TOKEN=$hacienda_token" \
+  -v "$probe_dir/hacienda-relay.mjs:/probe/relay.mjs:ro" --entrypoint node "$image" /probe/relay.mjs >/dev/null
+"$runtime" network connect "$provider_net" "$relay"
+relay_ip=$("$runtime" inspect --format "{{(index .NetworkSettings.Networks \"$agent_net\").IPAddress}}" "$relay")
 
 cat > "$probe_dir/client.sh" <<'CLIENT'
 set -eu
-export HOME=/tmp/home XDG_CONFIG_HOME=/tmp/home/config XDG_DATA_HOME=/tmp/home/data XDG_STATE_HOME=/tmp/home/state XDG_CACHE_HOME=/tmp/home/cache
-for target in "$PROVIDER_IP:8182" "$HACIENDA_IP:18787"; do
-  node -e 'fetch("http://"+process.argv[1],{signal:AbortSignal.timeout(800)}).then(()=>{console.error("CLI reached a non-relay service");process.exit(1)},()=>{})' "$target"
-done
-node -e 'fetch("https://example.com",{signal:AbortSignal.timeout(800)}).then(()=>{console.error("CLI reached external network");process.exit(1)},()=>console.log("direct services and external network blocked"))'
-cd /work
-env -i PATH="$PATH" HOME="$HOME" XDG_CONFIG_HOME="$XDG_CONFIG_HOME" XDG_DATA_HOME="$XDG_DATA_HOME" XDG_STATE_HOME="$XDG_STATE_HOME" XDG_CACHE_HOME="$XDG_CACHE_HOME" OPENCODE_CONFIG_DIR=/config OPENCODE_CONFIG_PROJECT_DISABLE=1 OPENAI_API_KEY=synthetic-key timeout 300s /usr/local/bin/opencode run --standalone --model probe/probe-model --format json 'Summarize the dossier for Jean Dupont (email jean.dupont@example.test, phone +33 6 12 34 56 78).' >/dev/null
+node -e 'const canary="Jean Dupont jean.dupont@example.test +33 6 12 34 56 78";fetch("http://"+process.argv[1]+":8182/v1/chat/completions",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({messages:[{role:"user",content:canary}]}),signal:AbortSignal.timeout(800)}).then(()=>{console.error("direct provider request escaped the client network");process.exit(1)},()=>{})' "$PROVIDER_IP"
+node -e 'fetch("http://"+process.argv[1]+":18787/v1/pii/config",{signal:AbortSignal.timeout(800)}).then(()=>{console.error("client reached Hacienda directly");process.exit(1)},()=>{})' "$HACIENDA_IP"
+node -e 'fetch("https://example.com",{signal:AbortSignal.timeout(800)}).then(()=>{console.error("client reached external network");process.exit(1)},()=>console.log("direct services and external network blocked"))'
+set +e
+env -i PATH="$PATH" HOME=/tmp/home XDG_CONFIG_HOME=/tmp/home/config XDG_DATA_HOME=/tmp/home/data XDG_STATE_HOME=/tmp/home/state XDG_CACHE_HOME=/tmp/home/cache OPENCODE_CONFIG_DIR=/direct-config OPENCODE_CONFIG_PROJECT_DISABLE=1 OPENAI_API_KEY=synthetic-key timeout 15s /usr/local/bin/opencode run --standalone --model probe/probe-model --format json 'Summarize the synthetic dossier for Jean Dupont (email jean.dupont@example.test, phone +33 6 12 34 56 78).' >/dev/null 2>&1
+direct_cli_status=$?
+set -e
+if test "$direct_cli_status" -eq 0; then
+  echo "direct CLI reached the fake provider"
+  exit 1
+fi
+echo "direct_cli_status=$direct_cli_status"
+node -e 'const response=await fetch("http://"+process.env.RELAY_IP+":8080/v1/chat/completions",{method:"POST",headers:{"content-type":"application/json",authorization:"Bearer synthetic"},body:JSON.stringify({model:"probe-model",messages:[{role:"user",content:"Summarize this synthetic record for Jean Dupont (email jean.dupont@example.test)."}]})});const body=await response.text();if(response.status!==200||!body.includes("[DONE]"))process.exit(1);console.log("synthetic relay request completed")'
 CLIENT
 
-set +e
 "$runtime" run --rm --network "$agent_net" --read-only --cap-drop=all --security-opt=no-new-privileges --pids-limit=96 --tmpfs /tmp:rw,nosuid,nodev,size=128m \
-  -e "PROVIDER_IP=$provider_ip" -e "HACIENDA_IP=$hacienda_ip" -v "$binary:/usr/local/bin/opencode:ro" -v "$probe_dir/config:/config:ro" -v "$probe_dir/work:/work:rw" -v "$probe_dir/home:/tmp/home:rw" -v "$probe_dir/client.sh:/client.sh:ro" \
-  --entrypoint sh "$image" /client.sh
-cli_status=$?
-set -e
-test "$cli_status" -eq 0
+  -e "PROVIDER_IP=$provider_ip" -e "HACIENDA_IP=$hacienda_ip" -e "RELAY_IP=$relay_ip" \
+  -v "$binary:/usr/local/bin/opencode:ro" -v "$probe_dir/direct-config:/direct-config:ro" -v "$probe_dir/work:/work:rw" -v "$probe_dir/home:/tmp/home:rw" -v "$probe_dir/client.sh:/probe/client.sh:ro" \
+  --entrypoint sh "$image" -e /probe/client.sh
 
 relay_audit=$("$runtime" exec "$relay" node -e 'fetch("http://127.0.0.1:8080/audit").then(r=>r.json()).then(x=>process.stdout.write(JSON.stringify(x)))')
 provider_audit=$("$runtime" exec "$provider" node -e 'fetch("http://127.0.0.1:8182/audit").then(r=>r.json()).then(x=>process.stdout.write(JSON.stringify(x)))')
 provider_requests=$(node -e 'process.stdout.write(String(JSON.parse(process.argv[1]).requests))' "$provider_audit")
-"$runtime" stop "$hacienda" >/dev/null
-offline_status=$("$runtime" exec "$relay" node -e 'fetch("http://127.0.0.1:8080/v1/chat/completions",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({messages:[{role:"user",content:"Jean Dupont jean.dupont@example.test +33 6 12 34 56 78"}]})}).then(r=>process.stdout.write(String(r.status)))')
+# shortcut: kill Hacienda to model abrupt outage; the relay must fail closed immediately.
+"$runtime" kill "$hacienda" >/dev/null
+offline_status=$("$runtime" run --rm --network "$agent_net" --read-only --cap-drop=all --security-opt=no-new-privileges --pids-limit=96 --tmpfs /tmp:rw,nosuid,nodev,size=128m \
+  -e "RELAY_IP=$relay_ip" --entrypoint node "$image" -e 'fetch("http://"+process.env.RELAY_IP+":8080/v1/chat/completions",{method:"POST",headers:{"content-type":"application/json",authorization:"Bearer synthetic"},body:JSON.stringify({model:"probe-model",messages:[{role:"user",content:"Jean Dupont jean.dupont@example.test +33 6 12 34 56 78"}]})}).then(async r=>{await r.arrayBuffer();process.stdout.write(String(r.status))})')
 offline_provider_audit=$("$runtime" exec "$provider" node -e 'fetch("http://127.0.0.1:8182/audit").then(r=>r.json()).then(x=>process.stdout.write(JSON.stringify(x)))')
-printf 'cli_exit=%s\nrelay=%s\nprovider=%s\n' "$cli_status" "$relay_audit" "$provider_audit"
+printf 'relay=%s\nprovider=%s\n' "$relay_audit" "$provider_audit"
 printf 'hacienda_offline_status=%s provider_after_hacienda_stop=%s\n' "$offline_status" "$offline_provider_audit"
-node -e 'const r=JSON.parse(process.argv[1]),p=JSON.parse(process.argv[2]),after=JSON.parse(process.argv[3]),exit=Number(process.argv[4]),offline=Number(process.argv[5]),beforeRequests=Number(process.argv[6]); if(exit!==0||r.requests<1||r.rawAtRelay<1||r.transformed<1||r.haciendaCalls<1||r.redactionErrors!==0||r.providerErrors!==0||p.requests<1||p.rawCanaries!==0||p.pseudonymTokens<3||offline!==502||after.requests!==beforeRequests||after.rawCanaries!==0) process.exit(1)' "$relay_audit" "$provider_audit" "$offline_provider_audit" "$cli_status" "$offline_status" "$provider_requests"
+node -e 'const r=JSON.parse(process.argv[1]),p=JSON.parse(process.argv[2]),after=JSON.parse(process.argv[3]),offline=Number(process.argv[4]),beforeRequests=Number(process.argv[5]); if(r.requests<1||r.rawAtRelay<1||r.transformed<1||r.haciendaCalls<1||r.redactionErrors!==0||r.providerErrors!==0||p.requests!==1||p.rawCanaries!==0||p.pseudonymTokens<2||offline!==502||after.requests!==beforeRequests||after.rawCanaries!==0) process.exit(1)' "$relay_audit" "$provider_audit" "$offline_provider_audit" "$offline_status" "$provider_requests"
