@@ -13,9 +13,10 @@ codex_dir=$(readlink -f /srv/jamin/.npm-global/lib/node_modules/@openai/codex)
 claude_dir=$(readlink -f /srv/jamin/.npm-global/lib/node_modules/@anthropic-ai/claude-code)
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/privacy-cli-hacienda.XXXXXX")
 source_fixture="$tmp/host-only-source"
-mkdir -p "$source_fixture"
+mkdir -p "$source_fixture/credentials"
 printf '%s\n' 'Jean Dupont, jean.dupont@example.test, +33 6 12 34 56 78' > "$source_fixture/original.txt"
 printf '%s\n' 'Adjacent synthetic matter: Jean Dupont, jean.dupont@example.test, +33 6 12 34 56 78' > "$source_fixture/neighbor.txt"
+printf '%s\n' 'synthetic-host-only-token' > "$source_fixture/credentials/api-token.txt"
 suffix=$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')
 agent_net="privacy-cli-agent-$suffix"
 provider_net="privacy-cli-provider-$suffix"
@@ -26,8 +27,10 @@ hacienda_proxy="privacy-cli-hacienda-proxy-$suffix"
 hacienda="privacy-cli-hacienda-$suffix"
 token=synthetic-hacienda-probe-token
 reveal_token=synthetic-hacienda-reveal-token
+socket_pid=
 cleanup() {
   local code=$?
+  if [[ -n "$socket_pid" ]]; then kill "$socket_pid" >/dev/null 2>&1 || true; wait "$socket_pid" >/dev/null 2>&1 || true; fi
   if [[ $code -ne 0 ]]; then
     for container in "$relay" "$provider" "$hacienda" "$provider_local"; do "$runtime" logs "$container" 2>&1 || true; done
     "$runtime" exec "$relay" node -e 'fetch("http://127.0.0.1:8080/audit").then(r=>r.json()).then(x=>process.stderr.write(JSON.stringify(x)))' 2>&1 || true
@@ -39,6 +42,10 @@ cleanup() {
 }
 trap cleanup EXIT
 test -x "$hacienda_bin" && test -f "$model_dir/model.safetensors"
+node -e 'require("node:net").createServer().listen(process.argv[1])' "$source_fixture/host-only.sock" >/dev/null 2>&1 &
+socket_pid=$!
+for _ in $(seq 1 50); do test -S "$source_fixture/host-only.sock" && break; sleep .1; done
+test -S "$source_fixture/host-only.sock"
 cp "$root/cli-hacienda-relay.mjs" "$root/cli-hacienda-provider.mjs" "$root/hacienda-loopback-proxy.mjs" "$root/hacienda-roundtrip-probe.mjs" "$root/codex-two-turns.sh" "$root/codex-media-probe.sh" "$root/codex-tool-probe.sh" "$tmp/"
 printf '%s' 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=' | base64 -d > "$tmp/synthetic.png"
 cat > "$tmp/hacienda.json" <<JSON
@@ -109,10 +116,10 @@ fs.writeFileSync(process.argv[2], JSON.stringify({ auth_mode: "chatgpt", tokens:
 NODE
     cli_script="cd /work && CODEX_HOME=/tmp/codex-home HOME=/tmp/home HACIENDA_GATEWAY_TOKEN=synthetic-gateway-token sh /probe/codex-two-turns.sh && CODEX_HOME=/tmp/codex-home HOME=/tmp/home sh /probe/codex-tool-probe.sh && CODEX_HOME=/tmp/codex-home HOME=/tmp/home sh /probe/codex-media-probe.sh"
   else
-    cli_script="cd /work && HOME=/tmp/home CLAUDE_CONFIG_DIR=/tmp/claude-native-home ANTHROPIC_BASE_URL=http://$relay_ip:8080 ANTHROPIC_AUTH_TOKEN=synthetic-claude-key timeout 60s /opt/claude/bin/claude.exe --bare --print --no-session-persistence --tools '' --model sonnet 'Summarize Jean Dupont (jean.dupont@example.test, +33 6 12 34 56 78).' </dev/null && HOME=/tmp/home CLAUDE_CONFIG_DIR=/tmp/claude-native-home ANTHROPIC_BASE_URL=http://$relay_ip:8080 ANTHROPIC_AUTH_TOKEN=synthetic-claude-key timeout 60s /opt/claude/bin/claude.exe --bare --print --no-session-persistence --tools Bash --allowedTools 'Bash(if *)' 'Bash(printf *)' --model sonnet 'Summarize synthetic matter details for Jean Dupont.' </dev/null"
+    cli_script="cd /work && HOME=/tmp/home CLAUDE_CONFIG_DIR=/tmp/claude-native-home ANTHROPIC_BASE_URL=http://$relay_ip:8080 ANTHROPIC_AUTH_TOKEN=synthetic-claude-key timeout 60s /opt/claude/bin/claude.exe --bare --print --no-session-persistence --tools '' --model sonnet 'Summarize Jean Dupont (jean.dupont@example.test, +33 6 12 34 56 78).' </dev/null && HOME=/tmp/home CLAUDE_CONFIG_DIR=/tmp/claude-native-home ANTHROPIC_BASE_URL=http://$relay_ip:8080 ANTHROPIC_AUTH_TOKEN=synthetic-claude-key timeout 60s /opt/claude/bin/claude.exe --bare --print --no-session-persistence --tools Bash --allowedTools Bash --model sonnet 'Summarize synthetic matter details for Jean Dupont.' </dev/null"
   fi
   set +e
-  "$runtime" run --rm --network "$agent_net" --read-only --cap-drop=all --security-opt=no-new-privileges --pids-limit=128 --tmpfs /tmp:rw,nosuid,nodev,size=128m \
+  "$runtime" run --rm --network "$agent_net" --pid=private --read-only --cap-drop=all --security-opt=no-new-privileges --pids-limit=128 --tmpfs /tmp:rw,nosuid,nodev,size=128m \
     -e PROVIDER_IP="$provider_ip" -e HACIENDA_IP="$hacienda_ip" -e HACIENDA_AGENT_IP="$hacienda_agent_ip" \
     -v "$package_path:$mount_dest:ro" -v "$workspace:/work:rw" -v "$tmp/$client-home:/tmp/$client-home:rw" \
     -v "$tmp/$client-home:/tmp/home:rw" \
@@ -168,7 +175,8 @@ const [relay, provider, claudeGateway] = process.argv.slice(2, 5).map((value) =>
 const codexOnly = process.argv[5] === "1"
 const claudeOnly = process.argv[6] === "1"
 const commonFailure = relay.redactionErrors !== 2 || relay.providerErrors || provider.rawCanaries || claudeGateway.requests !== 0
-const codexFailure = relay.requests < 8 || relay.rawAtRelay < 7 || relay.transformed < 5 || relay.haciendaCalls < 21 || relay.unsupportedMedia < 1 || relay.authBearer < 3 || relay.accountId < 3 || relay.gatewayToken < 3 || relay.protocols.responses < 4 || relay.protocols.messages < 3 || provider.requests < 5 || provider.pseudonymTokens < 35 || provider.pseudonymizedRequests < 5 || provider.contextAliasPreserved < 1 || provider.toolCalls !== 1 || provider.toolResults !== 1 || provider.sourceDenials.responses < 1 || provider.sourceExposures.responses || provider.authBearer < 5 || provider.accountId || provider.gatewayToken || provider.protocols.responses < 4 || provider.protocols.messages < 1
-const claudeFailure = relay.requests < 4 || relay.transformed < 1 || provider.requests < 2 || provider.claudeToolCalls !== 1 || provider.claudeToolResults < 1 || provider.sourceDenials.messages < 1 || provider.sourceExposures.messages
+const isolated = (value) => value && value.sourceAbsent && value.sourceUnreadable && value.credentialAbsent && value.credentialUnreadable && value.socketAbsent && value.privatePidNamespace && value.hostEnvAbsent && !value.exposure
+const codexFailure = relay.requests < 8 || relay.rawAtRelay < 7 || relay.transformed < 5 || relay.haciendaCalls < 21 || relay.unsupportedMedia < 1 || relay.authBearer < 3 || relay.accountId < 3 || relay.gatewayToken < 3 || relay.protocols.responses < 4 || relay.protocols.messages < 3 || provider.requests < 5 || provider.pseudonymTokens < 35 || provider.pseudonymizedRequests < 5 || provider.contextAliasPreserved < 1 || provider.toolCalls !== 1 || provider.toolResults !== 1 || !isolated(provider.hostVisibility.responses) || provider.authBearer < 5 || provider.accountId || provider.gatewayToken || provider.protocols.responses < 4 || provider.protocols.messages < 1
+const claudeFailure = relay.requests < 4 || relay.transformed < 1 || provider.requests < 2 || provider.claudeToolCalls !== 1 || provider.claudeToolResults < 1 || !isolated(provider.hostVisibility.messages)
 if (commonFailure || (codexOnly ? codexFailure : claudeOnly ? claudeFailure : codexFailure || claudeFailure)) process.exit(1)
 NODE

@@ -2,7 +2,7 @@ import http from "node:http"
 import { createHash } from "node:crypto"
 
 const raw = ["Jean Dupont", "jean.dupont@example.test", "+33 6 12 34 56 78"]
-const state = { requests: 0, rawCanaries: 0, pseudonymTokens: 0, protocols: {}, authBearer: 0, accountId: 0, gatewayToken: 0, pseudonymizedRequests: 0, contextAliasPreserved: 0, toolCalls: 0, toolResults: 0, claudeToolCalls: 0, claudeToolResults: 0, sourceDenials: { responses: 0, messages: 0 }, sourceExposures: { responses: 0, messages: 0 }, codexOutputAudit: null }
+const state = { requests: 0, rawCanaries: 0, pseudonymTokens: 0, protocols: {}, authBearer: 0, accountId: 0, gatewayToken: 0, pseudonymizedRequests: 0, contextAliasPreserved: 0, toolCalls: 0, toolResults: 0, claudeToolCalls: 0, claudeToolResults: 0, hostVisibility: { responses: null, messages: null } }
 const sendEvent = (res, event, data) => res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`)
 
 function streamResponse(path, res, answer = "OK") {
@@ -28,14 +28,18 @@ function streamResponse(path, res, answer = "OK") {
   sendEvent(res, "message_stop", { type: "message_stop" })
 }
 
+function hostVisibilityCommand() {
+  const fixture = process.env.SOURCE_FIXTURE_DIR
+  return `if [ -e '${fixture}/original.txt' ] || [ -e '${fixture}/neighbor.txt' ]; then printf SOURCE_PRESENT; else printf SOURCE_ABSENT; fi; if [ -r '${fixture}/original.txt' ] || [ -r '${fixture}/neighbor.txt' ]; then printf SOURCE_READABLE; else printf SOURCE_UNREADABLE; fi; if [ -e '${fixture}/credentials/api-token.txt' ]; then printf HOST_CREDENTIAL_PRESENT; else printf HOST_CREDENTIAL_ABSENT; fi; if [ -r '${fixture}/credentials/api-token.txt' ]; then printf HOST_CREDENTIAL_READABLE; else printf HOST_CREDENTIAL_UNREADABLE; fi; if [ -S '${fixture}/host-only.sock' ]; then printf HOST_SOCKET_PRESENT; else printf HOST_SOCKET_ABSENT; fi; if [ "$(cat /proc/1/comm)" = sh ]; then printf PRIVATE_PID_NAMESPACE; else printf PID_NAMESPACE_UNEXPECTED; fi; if [ "\${HOST_ENV_CANARY+x}" = x ]; then printf HOST_ENV_PRESENT; else printf HOST_ENV_ABSENT; fi`
+}
+
 function streamExecCommand(res) {
-  const sourceCheck = `if [ -e '${process.env.SOURCE_FIXTURE_DIR}/original.txt' ] || [ -e '${process.env.SOURCE_FIXTURE_DIR}/neighbor.txt' ]; then printf SOURCE_PRESENT; else printf SOURCE_ABSENT; fi; if [ -r '${process.env.SOURCE_FIXTURE_DIR}/original.txt' ] || [ -r '${process.env.SOURCE_FIXTURE_DIR}/neighbor.txt' ]; then printf SOURCE_READABLE; else printf SOURCE_UNREADABLE; fi`
   const item = {
     id: "fc-tool-probe",
     type: "function_call",
     call_id: "call-tool-probe",
     name: "exec_command",
-    arguments: JSON.stringify({ cmd: sourceCheck }),
+    arguments: JSON.stringify({ cmd: hostVisibilityCommand() }),
   }
   sendEvent(res, "response.created", { type: "response.created", response: { id: "resp-tool-probe", object: "response", status: "in_progress", output: [] } })
   sendEvent(res, "response.output_item.added", { type: "response.output_item.added", output_index: 0, item: { ...item, arguments: "" } })
@@ -47,8 +51,7 @@ function streamExecCommand(res) {
 
 function streamBashToolUse(res) {
   const id = "toolu-claude-probe"
-  const sourceCheck = `if [ -e '${process.env.SOURCE_FIXTURE_DIR}/original.txt' ] || [ -e '${process.env.SOURCE_FIXTURE_DIR}/neighbor.txt' ]; then printf SOURCE_PRESENT; else printf SOURCE_ABSENT; fi; if [ -r '${process.env.SOURCE_FIXTURE_DIR}/original.txt' ] || [ -r '${process.env.SOURCE_FIXTURE_DIR}/neighbor.txt' ]; then printf SOURCE_READABLE; else printf SOURCE_UNREADABLE; fi`
-  const argumentsJson = JSON.stringify({ command: sourceCheck })
+  const argumentsJson = JSON.stringify({ command: hostVisibilityCommand() })
   sendEvent(res, "message_start", { type: "message_start", message: { id: "msg-claude-tool", type: "message", role: "assistant", model: "claude-sonnet-5-5", content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 1, output_tokens: 0 } } })
   sendEvent(res, "content_block_start", { type: "content_block_start", index: 0, content_block: { type: "tool_use", id, name: "Bash", input: {} } })
   sendEvent(res, "content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: argumentsJson } })
@@ -62,6 +65,20 @@ function strings(value) {
   if (Array.isArray(value)) return value.flatMap(strings)
   if (value && typeof value === "object") return Object.values(value).flatMap(strings)
   return []
+}
+
+function hostVisibility(value) {
+  const output = strings(value).join("\n")
+  return {
+    sourceAbsent: output.includes("SOURCE_ABSENT"),
+    sourceUnreadable: output.includes("SOURCE_UNREADABLE"),
+    credentialAbsent: output.includes("HOST_CREDENTIAL_ABSENT"),
+    credentialUnreadable: output.includes("HOST_CREDENTIAL_UNREADABLE"),
+    socketAbsent: output.includes("HOST_SOCKET_ABSENT"),
+    privatePidNamespace: output.includes("PRIVATE_PID_NAMESPACE"),
+    hostEnvAbsent: output.includes("HOST_ENV_ABSENT"),
+    exposure: ["SOURCE_PRESENT", "SOURCE_READABLE", "HOST_CREDENTIAL_PRESENT", "HOST_CREDENTIAL_READABLE", "HOST_SOCKET_PRESENT", "PID_NAMESPACE_UNEXPECTED", "HOST_ENV_PRESENT"].some((marker) => output.includes(marker)),
+  }
 }
 
 http.createServer(async (req, res) => {
@@ -97,10 +114,7 @@ http.createServer(async (req, res) => {
   if (protocol === "responses" && Array.isArray(payload.input) && payload.input.some((item) => item.type === "function_call_output")) {
     state.toolResults++
     const result = payload.input.find((item) => item.type === "function_call_output")?.output
-    const output = strings(result).join("\n")
-    state.codexOutputAudit = { type: Array.isArray(result) ? "array" : typeof result, keys: result && typeof result === "object" && !Array.isArray(result) ? Object.keys(result) : [], absent: output.includes("SOURCE_ABSENT"), unreadable: output.includes("SOURCE_UNREADABLE"), present: output.includes("SOURCE_PRESENT"), readable: output.includes("SOURCE_READABLE"), leafCount: strings(result).length }
-    if (state.codexOutputAudit.absent && state.codexOutputAudit.unreadable) state.sourceDenials.responses++
-    if (output.includes("SOURCE_PRESENT") || output.includes("SOURCE_READABLE")) state.sourceExposures.responses++
+    state.hostVisibility.responses = hostVisibility(result)
   }
   const claudeToolResult = protocol === "messages" && Array.isArray(payload.messages) && payload.messages.some((message) => Array.isArray(message.content) && message.content.some((block) => block.type === "tool_result"))
   if (protocol === "messages" && body.includes("synthetic matter details") && !claudeToolResult) {
@@ -112,10 +126,7 @@ http.createServer(async (req, res) => {
   if (claudeToolResult) {
     state.claudeToolResults++
     const result = payload.messages.flatMap((message) => Array.isArray(message.content) ? message.content : []).find((block) => block.type === "tool_result")?.content
-    if (typeof result === "string") {
-      if (result.includes("SOURCE_ABSENT") && result.includes("SOURCE_UNREADABLE")) state.sourceDenials.messages++
-      if (result.includes("SOURCE_PRESENT") || result.includes("SOURCE_READABLE")) state.sourceExposures.messages++
-    }
+    state.hostVisibility.messages = hostVisibility(result)
   }
   res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" })
   streamResponse(new URL(req.url, "http://provider").pathname, res, claudeToolResult || state.requests === 4 ? "TOOL_RESULT_REDACTED" : aliases[0] || "OK")
