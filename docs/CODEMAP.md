@@ -1,4 +1,4 @@
-<!-- codemap:fingerprint:5d4865309ef8a903022b3c816e6b2f9b273089d1dfbf0b5f0f40285dffec7867 -->
+<!-- codemap:fingerprint:3c260bec857449cf42f6de78be78900028dbc86ba04ee9d06967fc3d742ba7b0 -->
 # Code map — integration
 
 > **Generated file.** Rebuilt from the working tree and the basemind index by
@@ -17,7 +17,7 @@
 ## Repository at a glance
 
 - **Files:** 1810 · **Lines:** 526410 · **Bytes:** 21778746
-- **Working tree:** 1 non-clean path(s)
+- **Working tree:** 0 non-clean path(s)
 - **HTTP routes:** 0 across 0 files ()
 
 ### Languages
@@ -113,6 +113,7 @@
 
 ### Recent commits (top 10)
 
+- `c0a156a5eb9d` docs: record CLI source confinement probe
 - `e8b062c97391` docs: record Claude tool egress proof
 - `0e5e89b2abf3` docs: record Codex tool cycle egress proof
 - `c5d79c100134` docs: record Claude relay feasibility
@@ -122,4 +123,3 @@
 - `c14432c8a951` docs: record Codex resumed-session continuity probe
 - `8b9c63d478c2` docs: record alias reveal and scope limits
 - `6a7083382e93` docs: refresh code map
-- `a5b96d292625` docs: record synthetic OAuth Hacienda PII probe
