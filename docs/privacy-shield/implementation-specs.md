@@ -72,6 +72,7 @@ Open each ticket only when its dependencies are satisfied. Keep provider and pla
 - Rune creates a fresh session bound to one matter and launches the CLI only against that matter's generated pseudonymized mirror.
 - The CLI process cannot read original files, sibling matter data, host credentials, or undeclared sockets; it cannot write to the mirror or original store.
 - Missing Hacienda readiness, stale/invalid projection, failed sandbox setup, unsupported document type, or supervisor disconnect prevents provider submission and reports a content-free error.
+- Provider egress stays blocked until the privacy hook is verified active; a missing, delayed, failed, disabled, or replaced hook, and every uncovered request path, blocks transmission before data reaches the provider.
 - A raw session cannot be promoted into protected mode. Protected state is explicit, per-session, and shown only while every required check is live.
 - Clean up temporary mirror/session data on normal close, cancellation, crash recovery, and expiry; persistent matter data follows the retention policy from PS-2.
 - Manual runtime evidence covers each OS advertised as supported. Platforms without equivalent confinement are disabled for this mode.
@@ -91,6 +92,7 @@ Open each ticket only when its dependencies are satisfied. Keep provider and pla
 
 - Rune-managed Codex sessions use exactly one approved OAuth/BYOK flow; no undocumented extraction or persistence of CLI credentials occurs.
 - Captures cover primary prompts, title, compaction, generation, tool calls/results, files and images, errors, retry, and fallback for every enabled transport.
+- Stateless `experimental.generate.text` and any other request path that does not invoke the session hooks are either independently mediated or refused in protected mode; a hook configured for normal sessions does not count as coverage.
 - Every outbound body is inspected after local pseudonymization; raw canaries are absent from provider captures. Uninspectable requests and provider errors fail closed.
 - Direct provider access, remote server sessions, and CLI sessions outside PS-3 cannot report protected status.
 - A fresh session verifies context continuity through pseudonym tokens while the original-to-token map stays local.
@@ -106,6 +108,7 @@ Open each ticket only when its dependencies are satisfied. Keep provider and pla
 
 - The supported Claude authentication route is approved for this product and account type. Claude.ai subscription credentials are never collected or relayed by Hacienda.
 - Captures cover prompts, title/summary/compaction, tools and MCP, files/images, errors, retries, and fallback for every enabled transport.
+- Stateless `experimental.generate.text` and any other request path that does not invoke the session hooks are either independently mediated or refused in protected mode; a hook configured for normal sessions does not count as coverage.
 - Every outbound body is inspected after local pseudonymization; raw canaries are absent from provider captures. Unsupported routes fail closed.
 - Direct provider access, remote server sessions, and CLI sessions outside PS-3 cannot report protected status.
 - A fresh session verifies context continuity through matter-scoped pseudonyms while the original-to-token map stays local.
