@@ -1,4 +1,4 @@
-<!-- codemap:fingerprint:3c260bec857449cf42f6de78be78900028dbc86ba04ee9d06967fc3d742ba7b0 -->
+<!-- codemap:fingerprint:2ca07c9ea03f5c70ee451a5b4d7fcd1390177da6aeabe8d368bd895a01063b62 -->
 # Code map — integration
 
 > **Generated file.** Rebuilt from the working tree and the basemind index by
@@ -17,7 +17,7 @@
 ## Repository at a glance
 
 - **Files:** 1810 · **Lines:** 526410 · **Bytes:** 21778746
-- **Working tree:** 0 non-clean path(s)
+- **Working tree:** 1 non-clean path(s)
 - **HTTP routes:** 0 across 0 files ()
 
 ### Languages
@@ -113,6 +113,7 @@
 
 ### Recent commits (top 10)
 
+- `0a591b12c405` docs: refresh code map
 - `c0a156a5eb9d` docs: record CLI source confinement probe
 - `e8b062c97391` docs: record Claude tool egress proof
 - `0e5e89b2abf3` docs: record Codex tool cycle egress proof
@@ -122,4 +123,3 @@
 - `b9c4d551f5e0` docs: refresh code map
 - `c14432c8a951` docs: record Codex resumed-session continuity probe
 - `8b9c63d478c2` docs: record alias reveal and scope limits
-- `6a7083382e93` docs: refresh code map
