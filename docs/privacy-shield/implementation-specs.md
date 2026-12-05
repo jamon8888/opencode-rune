@@ -76,6 +76,8 @@ Open each ticket only when its dependencies are satisfied. Keep provider and pla
 - Clean up temporary mirror/session data on normal close, cancellation, crash recovery, and expiry; persistent matter data follows the retention policy from PS-2.
 - Manual runtime evidence covers each OS advertised as supported. Platforms without equivalent confinement are disabled for this mode.
 
+**Rune seam audit (2026-12-05):** the Claude Connect screen exposes `claude auth login` and then refreshes the account/model catalog; this is credential setup, not a managed CLI launch or egress boundary. `apps/desktop/src/workspace/servers/sidecar/process.rs::spawn_detached` launches the OpenCode service with a cleared environment, but it is detached and does not confine filesystem or network access. `crates/opencode-plugin-runtime/src/process::Spec` and `start` provide child-process I/O, timeout, and lifecycle handling; they expose no filesystem/network policy. Do not treat these helpers or the Connect screen as a sandbox. PS-3 needs a new, explicitly enforced launch boundary; whether that boundary can remain outside Rune's core must be proven before claiming a native protected mode.
+
 **Out of scope:** remote Rune servers, arbitrary external CLI sessions, and administrators with control of the host.
 
 ### PS-4 — Mediate Codex requests under an approved auth route
