@@ -67,6 +67,7 @@ for _ in $(seq 1 100); do
   sleep .1
 done
 test "$ready" = true
+"$runtime" exec -e "TOKEN=$hacienda_token" "$hacienda" node -e 'const aliases=[];for(let i=0;i<2;i++){const text=JSON.stringify([{role:"user",content:"Jean Dupont"}]);const r=await fetch("http://127.0.0.1:18787/v1/pii/redact",{method:"POST",headers:{authorization:"Bearer "+process.env.TOKEN,"content-type":"application/json"},body:JSON.stringify({text})});const j=await r.json();aliases.push(j.redacted_text.match(/\[(?:PERSON|FULLNAME):k1:[A-Z2-7]+\]/)?.[0]??null)}if(aliases[0]===null||aliases[0]!==aliases[1])process.exit(1)'
 
 "$runtime" run -d --rm --name "$relay" --network "$agent_net" --network-alias relay \
   -e "PROVIDER_URL=http://$provider_ip:8182" -e "HACIENDA_URL=http://$hacienda_ip:18787" -e "HACIENDA_TOKEN=$hacienda_token" \
