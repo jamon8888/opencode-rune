@@ -1,4 +1,4 @@
-<!-- codemap:fingerprint:61fb4d9f7d4a64f2ecfb4416bf4220cd4314876c8ac8abd1332db87d6ea34baa -->
+<!-- codemap:fingerprint:a10c4af762598c8483092c3caf58676b7d55686ed1266629721977d673a3d23e -->
 # Code map — integration
 
 > **Generated file.** Rebuilt from the working tree and the basemind index by
@@ -17,7 +17,7 @@
 ## Repository at a glance
 
 - **Files:** 1810 · **Lines:** 526410 · **Bytes:** 21778746
-- **Working tree:** 0 non-clean path(s)
+- **Working tree:** 1 non-clean path(s)
 - **HTTP routes:** 0 across 0 files ()
 
 ### Languages
@@ -113,6 +113,7 @@
 
 ### Recent commits (top 10)
 
+- `552842669741` docs: refresh generated codemap
 - `737284fd1fbf` docs: record Codex and Claude Hacienda relay probe
 - `38b53372dccc` docs: record passing per-message Hacienda relay
 - `57b0769f8b80` spike: verify stable Hacienda pseudonyms
@@ -122,4 +123,3 @@
 - `e2d4ab222759` spike: route CLI through Hacienda redaction relay
 - `8debe94ed9ab` docs: record Hacienda relay probe outcome
 - `153aa8078f72` docs: record split-network relay evidence
-- `fd8af295a3d7` docs: track scoped Privacy Shield issues
