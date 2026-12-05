@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Synthetic host variable used to verify the CLI container does not inherit host env.
+export HOST_ENV_CANARY=synthetic-host-env-canary
+
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 runtime=${CONTAINER_RUNTIME:-podman}
 image=${PROBE_IMAGE:-node:22-bookworm-slim}
