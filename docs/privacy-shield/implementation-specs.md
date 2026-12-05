@@ -1,0 +1,120 @@
+# Privacy Shield: implementation specs
+
+These specs turn Wayfinder #2 and research issues #11–#14 into bounded engineering work. They are draft issue bodies, not authorization to handle real client files or claim a protected mode.
+
+## Release gates
+
+Keep implementation tickets blocked until their listed gates are met. A pseudonymized passage can still disclose privileged facts or identify a person. No detector, sandbox, or provider route proves zero risk.
+
+| Gate | Evidence required | Current result |
+| --- | --- | --- |
+| M0 — supplier and firm approval | Written firm approval of each supplier, account type, payload class, retention, region, subprocessors, and deletion terms; provider-specific auth route documented | Not met. #11 research is closed, but firm approval is external and must be recorded before real matter data is sent. |
+| M1 — Hacienda and local RAG | Reviewed/merged protected DTO fix; legacy versions audited; local durable encrypted per-matter index, deletion and restore behavior demonstrated | Partial. Hacienda candidate works in a local worktree and passes text/OCR runtime checks; it is unpublished. Durable RAG, legacy content disposition, and production key/storage lifecycle are not verified. |
+| M2 — process confinement | Rune-managed launch on each supported OS; original and neighbor files inaccessible; tools/MCP and network policy enforced; failure blocks launch | Not met. Linux Podman proves a read-only mirror and absent original, but both CLIs sent a raw prompt canary to a loopback fake provider. Rune does not launch this profile. |
+| M3 — provider egress | Provider-specific, end-to-end Rune capture for every enabled transport and auxiliary call; no direct fallback; unsupported routes refused | Not met. Custom Codex/Claude endpoints route SSE but receive the raw canary. Auxiliary calls and several bypass surfaces remain untested. |
+
+M0 is a human/legal gate; software work cannot satisfy it. Until M0–M3 pass, ship no feature labeled protected and run only synthetic data.
+
+## Draft tickets
+
+Open each ticket only when its dependencies are satisfied. Keep provider and platform tickets separate so a partial result cannot be mistaken for universal coverage.
+
+### PS-1 — Review and publish Hacienda protected document contract
+
+**Part of:** Wayfinder #2, gate M1
+**Depends on:** issue #14 decision and Hacienda maintainer review
+
+**Scope:** review the isolated Hacienda candidate on `fix/wayfinder-14-safe-document-dtos`, then merge it in the Hacienda repository through its normal PR process. This ticket covers the document API contract and migration only; it does not claim the full RAG is production-ready.
+
+**Acceptance criteria**
+
+- Sync, async job storage/result, version DTOs, and nested structured extraction responses contain no original entity spans or extracted text outside the explicit pseudonymized content field.
+- Protected routes refuse before extraction when pseudonymization, loaded NER, or required OCR capability is unavailable; PDFs/images fail closed unless both Tesseract build support and enabled runtime configuration are present.
+- Tests exercise response serialization with synthetic canaries, including nested OCR page hierarchy; existing API unit and integration suites pass.
+- Migration `0012` is applied to disposable legacy fixtures. A documented audit/purge procedure exists for legacy `document_versions.content`, which the migration cannot classify as raw versus pseudonymized.
+- OCR languages shipped by supported packages are listed and verified; unsupported/missing language data fails closed with a content-free error.
+- The changelog and OpenAPI describe protected versus generic extraction routes without implying anonymity.
+
+**Out of scope:** encrypted durable RAG, firm approval, Rune wiring, provider access, and real client data.
+
+### PS-2 — Build local per-matter RAG storage and lifecycle
+
+**Part of:** Wayfinder #2, gate M1
+**Depends on:** PS-1 merged; storage threat model and key ownership decision
+
+**Acceptance criteria**
+
+- Each matter has a distinct local namespace and cryptographic key boundary for source references, pseudonym mappings, chunks, embeddings, metadata, caches, and audit records.
+- Ingestion uses only the protected Hacienda contract; no raw extraction DTO, original filename/path, or unredacted span enters the index, logs, telemetry, or crash reports.
+- Embeddings and reranking run locally. Network capture shows no query, document text, or embedding sent to an external embedding/reranking service.
+- Exact search and semantic search return pseudonymized passages with stable local document/page/chunk references. A query for a synthetic identity is resolved locally to its matter-scoped pseudonym before retrieval.
+- Deleting a matter removes originals, mappings, index rows/files, vectors, caches, and derived artifacts; backup restore and key loss behavior are documented and manually verified.
+- Cross-matter retrieval attempts return no result. Runtime checks use separate synthetic matters and canary identities.
+
+**Out of scope:** returning original names to a model, cloud vector stores, and claims that pseudonymized facts are non-confidential.
+
+### PS-3 — Add Rune matter supervisor and fail-closed lifecycle
+
+**Part of:** Wayfinder #2, gates M1–M2
+**Depends on:** PS-1 and PS-2; platform-specific confinement design
+
+**Acceptance criteria**
+
+- Rune creates a fresh session bound to one matter and launches the CLI only against that matter's generated pseudonymized mirror.
+- The CLI process cannot read original files, sibling matter data, host credentials, or undeclared sockets; it cannot write to the mirror or original store.
+- Missing Hacienda readiness, stale/invalid projection, failed sandbox setup, unsupported document type, or supervisor disconnect prevents provider submission and reports a content-free error.
+- A raw session cannot be promoted into protected mode. Protected state is explicit, per-session, and shown only while every required check is live.
+- Clean up temporary mirror/session data on normal close, cancellation, crash recovery, and expiry; persistent matter data follows the retention policy from PS-2.
+- Manual runtime evidence covers each OS advertised as supported. Platforms without equivalent confinement are disabled for this mode.
+
+**Out of scope:** remote Rune servers, arbitrary external CLI sessions, and administrators with control of the host.
+
+### PS-4 — Mediate Codex requests under an approved auth route
+
+**Part of:** Wayfinder #2, gate M3
+**Depends on:** M0 Codex approval; PS-3; a documented Codex route that does not violate the chosen token-ownership policy
+
+**Acceptance criteria**
+
+- Rune-managed Codex sessions use exactly one approved OAuth/BYOK flow; no undocumented extraction or persistence of CLI credentials occurs.
+- Captures cover primary prompts, title, compaction, generation, tool calls/results, files and images, errors, retry, and fallback for every enabled transport.
+- Every outbound body is inspected after local pseudonymization; raw canaries are absent from provider captures. Uninspectable requests and provider errors fail closed.
+- Direct provider access, remote server sessions, and CLI sessions outside PS-3 cannot report protected status.
+- A fresh session verifies context continuity through pseudonym tokens while the original-to-token map stays local.
+
+**Stop condition:** if the required OAuth flow forces Rune to handle credentials against the approved policy, disable that Codex mode; do not substitute a gateway silently.
+
+### PS-5 — Mediate Claude Code requests under an approved auth route
+
+**Part of:** Wayfinder #2, gate M3
+**Depends on:** M0 Claude approval; PS-3; a provider-authorized auth route
+
+**Acceptance criteria**
+
+- The supported Claude authentication route is approved for this product and account type. Claude.ai subscription credentials are never collected or relayed by Hacienda.
+- Captures cover prompts, title/summary/compaction, tools and MCP, files/images, errors, retries, and fallback for every enabled transport.
+- Every outbound body is inspected after local pseudonymization; raw canaries are absent from provider captures. Unsupported routes fail closed.
+- Direct provider access, remote server sessions, and CLI sessions outside PS-3 cannot report protected status.
+- A fresh session verifies context continuity through matter-scoped pseudonyms while the original-to-token map stays local.
+
+**Stop condition:** if no approved route can preserve the user's intended Claude auth without prohibited credential mediation, Claude stays unavailable in protected mode.
+
+### PS-6 — Security review and synthetic pilot
+
+**Part of:** Wayfinder #2, gate M4
+**Depends on:** PS-1–PS-5 on the selected platforms/providers; firm approval recorded
+
+**Acceptance criteria**
+
+- Threat model covers prompt injection, tool exfiltration, process/IPC escape, logs/crashes, backups, deletion, key rotation/loss, updates, and malicious or malformed documents.
+- Independent reviewer reproduces the supported-path and bypass checks from a clean install using synthetic matter data.
+- Incident response, revocation, purge, backup restore, and update rollback are exercised and documented.
+- The UI and docs distinguish local processing, provider-approved transmission, and non-protected sessions; no “zero leak,” “anonymous,” or absolute-safety claim is made.
+- A real-matter pilot begins only after explicit firm authorization and written supplier approval for that matter's data class.
+
+## Current ticket handling
+
+- Keep #12 open: CLI fake-provider captures prove routing only; the raw prompt canary and uncovered secondary calls prevent an egress claim.
+- Keep #13 open: Podman proves a Linux mirror primitive only; Rune-managed launch and complete process confinement are missing.
+- Keep #14 open: Hacienda candidate fixes the observed DTO/OCR leaks locally, but is unpublished and M1 still lacks legacy content disposition and durable RAG evidence.
+- Do not generate the supplied 33-issue backlog wholesale. Open the six bounded tickets above as GitHub child issues only as their gates/dependencies allow, then link each to #2.

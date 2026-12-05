@@ -20,6 +20,10 @@ Checked against this repository's plugin contract and the Hacienda Engine checko
 
 These are findings for planning, not acceptance of the package's security claims. The `Privacy Shield local` Wayfinder map tracks the decisions and evidence needed before implementation.
 
+## Agent handoff
+
+For the bounded implementation specs, release gates, dependencies, and acceptance criteria derived from Wayfinder #2 and issues #11–#14, read [`implementation-specs.md`](implementation-specs.md) before opening or implementing a Privacy Shield ticket. Treat its ticket bodies as drafts until their gates pass.
+
 ## Server-side integration boundary
 
 The desktop plugin contract above is not the provider-send boundary. Rune launches or connects to a separate `opencode serve --service` CLI; provider requests leave from that server. A Rust desktop feature or composer command cannot guarantee that an external or remote server pseudonymizes its requests.
