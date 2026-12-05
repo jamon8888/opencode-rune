@@ -131,12 +131,16 @@ printf 'hacienda_pseudonym_roundtrip=%s\n' "$roundtrip"
 case "$roundtrip" in 'stable_alias=1 relay_reveal_denied=1 local_reveal=1 exact_case_preserved='[01]' raw_output_suppressed=1') ;; *) exit 1 ;; esac
 relay_post() {
   local body=$1
-  "$runtime" run --rm --network "$agent_net" -e "RELAY_URL=http://$relay_ip:8080" -e "BODY=$body" --entrypoint node "$image" -e \
-    'fetch(process.env.RELAY_URL+"/v1/messages",{method:"POST",headers:{"content-type":"application/json"},body:process.env.BODY}).then(async r=>{process.stdout.write(String(r.status));if(r.status!==502)process.exitCode=1},()=>process.exit(1))'
+  local expected=${2:-502}
+  "$runtime" run --rm --network "$agent_net" -e "RELAY_URL=http://$relay_ip:8080" -e "BODY=$body" -e "EXPECTED_STATUS=$expected" --entrypoint node "$image" -e \
+    'fetch(process.env.RELAY_URL+"/v1/messages",{method:"POST",headers:{"content-type":"application/json"},body:process.env.BODY}).then(async r=>{process.stdout.write(String(r.status));if(r.status!==Number(process.env.EXPECTED_STATUS))process.exitCode=1},()=>process.exit(1))'
 }
 unsupported_status=$(relay_post '{"model":"probe","messages":[{"role":"user","content":"synthetic"}],"metadata":"Jean Dupont"}')
 printf 'unsupported_canary_status=%s\n' "$unsupported_status"
 test "$unsupported_status" = 502
+tool_output_status=$(relay_post '{"model":"probe","input":[{"type":"function_call_output","call_id":"call_probe","output":"Jean Dupont, jean.dupont@example.test, +33 6 12 34 56 78"}]}' 200)
+printf 'tool_output_status=%s\n' "$tool_output_status"
+test "$tool_output_status" = 200
 "$runtime" stop "$hacienda" >/dev/null
 offline_status=$(relay_post '{"model":"probe","messages":[{"role":"user","content":"Jean Dupont, jean.dupont@example.test, +33 6 12 34 56 78"}]}')
 printf 'hacienda_offline_status=%s\n' "$offline_status"
@@ -146,4 +150,4 @@ provider_audit=$("$runtime" exec "$provider" node -e 'fetch("http://127.0.0.1:81
 claude_provider_audit=$("$runtime" exec "$provider_local" node -e 'fetch("http://127.0.0.1:8183/audit").then(r=>r.json()).then(x=>process.stdout.write(JSON.stringify(x)))')
 claude_request_audit=$("$runtime" exec "$provider_local" node -e 'fetch("http://127.0.0.1:18788/__probe/audit").then(r=>r.json()).then(x=>process.stdout.write(JSON.stringify(x)))')
 printf 'relay=%s\nprovider=%s\nclaude_provider=%s\nclaude_request_shape=%s\n' "$relay_audit" "$provider_audit" "$claude_provider_audit" "$claude_request_audit"
-node -e 'const r=JSON.parse(process.argv[1]),p=JSON.parse(process.argv[2]),c=JSON.parse(process.argv[3]),only=process.argv[4]==="1"; if(r.requests<5||r.rawAtRelay!==4||r.transformed!==2||r.redactionErrors!==2||r.unsupportedMedia<1||r.providerErrors||r.authBearer<2||r.accountId<2||r.gatewayToken<2||r.protocols.responses<2||r.protocols.messages<2||p.requests!==2||p.rawCanaries||p.pseudonymTokens<3||p.pseudonymizedRequests!==2||p.contextAliasPreserved<1||p.authBearer!==2||p.accountId||p.gatewayToken||p.protocols.responses!==2||p.protocols.messages||(only?c.requests!==0:(c.requests!==1||c.rawCanaries||c.pseudonymTokens<3||c.protocols.responses||c.protocols.messages!==1))) process.exit(1)' "$relay_audit" "$provider_audit" "$claude_provider_audit" "${CODEX_ONLY:-0}"
+node -e 'const r=JSON.parse(process.argv[1]),p=JSON.parse(process.argv[2]),c=JSON.parse(process.argv[3]),only=process.argv[4]==="1"; if(r.requests<6||r.rawAtRelay!==5||r.transformed!==3||r.haciendaCalls<19||r.redactionErrors!==2||r.unsupportedMedia<1||r.providerErrors||r.authBearer<2||r.accountId<2||r.gatewayToken<2||r.protocols.responses<2||r.protocols.messages<3||p.requests!==3||p.rawCanaries||p.pseudonymTokens<35||p.pseudonymizedRequests!==3||p.contextAliasPreserved<1||p.authBearer!==3||p.accountId||p.gatewayToken||p.protocols.responses!==2||p.protocols.messages!==1||(only?c.requests!==0:(c.requests!==1||c.rawCanaries||c.pseudonymTokens<3||c.protocols.responses||c.protocols.messages!==1))) process.exit(1)' "$relay_audit" "$provider_audit" "$claude_provider_audit" "${CODEX_ONLY:-0}"

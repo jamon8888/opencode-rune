@@ -2,7 +2,7 @@ import http from "node:http"
 
 const raw = ["Jean Dupont", "jean.dupont@example.test", "+33 6 12 34 56 78"]
 const state = { requests: 0, transformed: 0, rawAtRelay: 0, haciendaCalls: 0, redactionErrors: 0, unsupportedMedia: 0, providerErrors: 0, protocols: {}, authBearer: 0, accountId: 0, gatewayToken: 0 }
-const textFields = new Set(["input", "instructions", "content", "text", "input_text", "system", "system_prompt", "prompt", "messages"])
+const textFields = new Set(["input", "instructions", "content", "text", "input_text", "system", "system_prompt", "prompt", "messages", "output", "arguments"])
 const containsRaw = (value) => raw.some((item) => value.includes(item))
 const mediaKey = /^(?:image(?:s|_url|_detail)?|input_image|file(?:_id)?|input_file|audio|input_audio|video|input_video)$/i
 
