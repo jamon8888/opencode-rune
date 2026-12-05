@@ -41,7 +41,7 @@ Open each ticket only when its dependencies are satisfied. Keep provider and pla
 ### PS-2 — Build local per-matter RAG storage and lifecycle
 
 **Part of:** Wayfinder #2, gate M1
-**Depends on:** PS-1 merged; storage threat model and key ownership decision
+**Depends on:** PS-1 merged; align with Hacienda Wayfinder [#145](https://github.com/jamon8888/hacienda-engine/issues/145) and [#154](https://github.com/jamon8888/hacienda-engine/issues/154); storage threat model and key ownership decision
 
 **Acceptance criteria**
 
@@ -58,7 +58,8 @@ Open each ticket only when its dependencies are satisfied. Keep provider and pla
 
 - `crates/hacienda-rag/src/backends/lancedb.rs` already provides durable embedded LanceDB, hybrid retrieval, and document deletion. Its chunk schema stores content, dense/sparse/multi-vector embeddings, metadata, dossier IDs, and version references. No encryption boundary is implemented in this RAG adapter; deleting rows alone is not secure erasure evidence.
 - `apps/hacienda-secrecy-client/src-tauri/src/local_vault.rs` and `vault_integration.rs` encrypt original blobs and keep the SQLite catalogue separate from ciphertext. This does not encrypt or wrap the LanceDB index, and its current key resolver is a vault-level key rather than a per-matter RAG key boundary.
-- Therefore, PS-2 cannot be satisfied by selecting the existing LanceDB backend or reusing the secrecy-client vault as-is. First choose the threat model and key lifecycle, then implement or integrate authenticated encryption for every persisted RAG artifact and verify deletion/backup/restore behavior. Keep exact and semantic retrieval local; do not point embeddings or reranking at a hosted service.
+- Hacienda already tracks this storage lifecycle in Wayfinder #145 (SQLite canonical vault and derived LanceDB index) and #154 (key recovery/rotation). The checked-out `sqlite_vault.rs` explicitly records index intent only; it does not write or encrypt the RAG index. Reuse that owner-approved contract when it is delivered; do not create a competing Rune vault or treat the current foundation as complete.
+- Therefore, PS-2 cannot be satisfied by selecting the existing LanceDB backend or reusing the secrecy-client vault as-is. First align the threat model and key lifecycle with Hacienda #145/#154, then implement or integrate authenticated encryption for every persisted RAG artifact and verify deletion/backup/restore behavior. Keep exact and semantic retrieval local; do not point embeddings or reranking at a hosted service.
 - The reviewed repository paths are evidence for design only. This is not a claim that the current Hacienda RAG is safe for privileged matter data.
 
 ### PS-3 — Add Rune matter supervisor and fail-closed lifecycle
