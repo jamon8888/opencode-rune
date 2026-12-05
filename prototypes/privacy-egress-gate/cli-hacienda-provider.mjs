@@ -41,4 +41,4 @@ http.createServer(async (req, res) => {
   res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" })
   streamResponse(new URL(req.url, "http://provider").pathname, res)
   res.end()
-}).listen(8182, "0.0.0.0")
+}).listen(Number(process.env.PORT) || 8182, process.env.PROVIDER_BIND || "0.0.0.0")

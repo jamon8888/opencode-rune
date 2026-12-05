@@ -17,20 +17,23 @@ agent_net="privacy-cli-agent-$suffix"
 provider_net="privacy-cli-provider-$suffix"
 relay="privacy-cli-relay-$suffix"
 provider="privacy-cli-provider-$suffix"
+provider_local="privacy-cli-local-provider-$suffix"
+hacienda_proxy="privacy-cli-hacienda-proxy-$suffix"
 hacienda="privacy-cli-hacienda-$suffix"
 token=synthetic-hacienda-probe-token
 cleanup() {
   local code=$?
   if [[ $code -ne 0 ]]; then
-    for container in "$relay" "$provider" "$hacienda"; do "$runtime" logs "$container" 2>&1 || true; done
+    for container in "$relay" "$provider" "$hacienda" "$provider_local"; do "$runtime" logs "$container" 2>&1 || true; done
+    "$runtime" exec "$provider_local" node -e 'fetch("http://127.0.0.1:18788/__probe/audit").then(r=>r.json()).then(x=>process.stderr.write(JSON.stringify(x)))' 2>&1 || true
   fi
-  "$runtime" rm -f "$relay" "$provider" "$hacienda" >/dev/null 2>&1 || true
+  "$runtime" rm -f "$relay" "$hacienda_proxy" "$provider_local" "$provider" "$hacienda" >/dev/null 2>&1 || true
   "$runtime" network rm "$agent_net" "$provider_net" >/dev/null 2>&1 || true
   rm -rf "$tmp"
 }
 trap cleanup EXIT
 test -x "$hacienda_bin" && test -f "$model_dir/model.safetensors"
-cp "$root/cli-hacienda-relay.mjs" "$root/cli-hacienda-provider.mjs" "$tmp/"
+cp "$root/cli-hacienda-relay.mjs" "$root/cli-hacienda-provider.mjs" "$root/hacienda-loopback-proxy.mjs" "$tmp/"
 cat > "$tmp/hacienda.json" <<JSON
 {"auth":{"enabled":true,"resolver":"memory","static_tokens":[{"id":"probe","token":"$token","principal_id":"probe","capabilities":["documents:process"]}]},"pii":{"redaction":{"mode":"pseudonymize","key_id":"k1"},"model":{"enabled":true,"model_dir":"/models","model_id":"fastino/gliner2-privacy-filter-PII-multi"}}}
 JSON
@@ -41,18 +44,25 @@ provider_ip=$("$runtime" inspect --format "{{(index .NetworkSettings.Networks \"
 key=$(printf '07%.0s' {1..64})
 "$runtime" run -d --name "$hacienda" --network "$provider_net" --network-alias hacienda \
   -e HACIENDA_PSEUDONYM_ACTIVE_KEY=k1 -e "HACIENDA_PSEUDONYM_KEY_K1=$key" \
-  -v "$hacienda_bin:/usr/local/bin/hacienda:ro" -v "$model_dir:/models:ro" -v "$tmp/hacienda.json:/probe/hacienda.json:ro" \
-  --entrypoint /usr/local/bin/hacienda "$hacienda_image" serve --config /probe/hacienda.json --bind 0.0.0.0:18787 >/dev/null
+  -e HACIENDA_ANTHROPIC_MESSAGES_ENDPOINT=http://127.0.0.1:8183/v1/messages -e HACIENDA_ANTHROPIC_MESSAGES_API_KEY=synthetic-upstream-key \
+  -v "$hacienda_bin:/usr/local/bin/hacienda:ro" -v /etc/ssl/certs:/etc/ssl/certs:ro -v "$model_dir:/models:ro" -v "$tmp/hacienda.json:/probe/hacienda.json:ro" \
+  --entrypoint /usr/local/bin/hacienda "$hacienda_image" serve --config /probe/hacienda.json --bind 127.0.0.1:18787 >/dev/null
 hacienda_ip=$("$runtime" inspect --format "{{(index .NetworkSettings.Networks \"$provider_net\").IPAddress}}" "$hacienda")
+"$runtime" run -d --name "$provider_local" --network "container:$hacienda" \
+  -e PORT=8183 -e PROVIDER_BIND=127.0.0.1 -v "$tmp/cli-hacienda-provider.mjs:/probe/provider.mjs:ro" \
+  --entrypoint node "$image" /probe/provider.mjs >/dev/null
+"$runtime" run -d --name "$hacienda_proxy" --network "container:$hacienda" -v "$tmp/hacienda-loopback-proxy.mjs:/probe/proxy.mjs:ro" --entrypoint node "$image" /probe/proxy.mjs >/dev/null
 ready=false
 for _ in $(seq 1 100); do
-  status=$("$runtime" run --rm --network "$provider_net" -e "TOKEN=$token" -e "TARGET=$hacienda_ip" --entrypoint node "$image" -e 'fetch("http://"+process.env.TARGET+":18787/v1/pii/config",{headers:{authorization:"Bearer "+process.env.TOKEN},signal:AbortSignal.timeout(800)}).then(r=>process.stdout.write(String(r.status)),()=>process.stdout.write("000"))' 2>/dev/null || true)
+  status=$("$runtime" exec -e "TOKEN=$token" "$provider_local" node -e 'fetch("http://127.0.0.1:18787/v1/pii/config",{headers:{authorization:"Bearer "+process.env.TOKEN},signal:AbortSignal.timeout(800)}).then(r=>process.stdout.write(String(r.status)),()=>process.stdout.write("000"))' 2>/dev/null || true)
   if [[ "$status" =~ ^2[0-9][0-9]$ ]]; then ready=true; break; fi
   sleep .1
 done
 test "$ready" = true
+"$runtime" network connect --alias hacienda "$agent_net" "$hacienda"
+hacienda_agent_ip=$("$runtime" inspect --format "{{(index .NetworkSettings.Networks \"$agent_net\").IPAddress}}" "$hacienda")
 "$runtime" run -d --name "$relay" --network "$agent_net" --network-alias relay \
-  -e "PROVIDER_URL=http://$provider_ip:8182" -e "HACIENDA_URL=http://$hacienda_ip:18787" -e "HACIENDA_TOKEN=$token" \
+  -e "PROVIDER_URL=http://$provider_ip:8182" -e "HACIENDA_URL=http://$hacienda_ip:18788" -e "HACIENDA_TOKEN=$token" \
   -v "$tmp/cli-hacienda-relay.mjs:/probe/relay.mjs:ro" --entrypoint node "$image" /probe/relay.mjs >/dev/null
 "$runtime" network connect "$provider_net" "$relay"
 relay_ip=$("$runtime" inspect --format "{{(index .NetworkSettings.Networks \"$agent_net\").IPAddress}}" "$relay")
@@ -82,15 +92,15 @@ wire_api = "responses"
 TOML
     cli_script="cd /work && CODEX_HOME=/tmp/codex-home HOME=/tmp/home OPENAI_API_KEY=synthetic-key timeout 240s node /opt/codex/bin/codex.js exec --ephemeral --skip-git-repo-check --sandbox read-only --model probe-model --json 'Summarize Jean Dupont (jean.dupont@example.test, +33 6 12 34 56 78).' </dev/null"
   else
-    cli_script="cd /work && HOME=/tmp/home CLAUDE_CONFIG_DIR=/tmp/claude-home ANTHROPIC_BASE_URL=http://$relay_ip:8080 ANTHROPIC_API_KEY=synthetic-key timeout 240s /opt/claude/bin/claude.exe --bare --print --no-session-persistence --tools '' --model sonnet 'Summarize Jean Dupont (jean.dupont@example.test, +33 6 12 34 56 78).' </dev/null"
+    cli_script="cd /work && HOME=/tmp/home CLAUDE_CONFIG_DIR=/tmp/claude-native-home ANTHROPIC_BASE_URL=http://$hacienda_agent_ip:18788 ANTHROPIC_AUTH_TOKEN=$token timeout 240s /opt/claude/bin/claude.exe --bare --print --no-session-persistence --tools '' --model sonnet 'Summarize Jean Dupont (jean.dupont@example.test, +33 6 12 34 56 78).' </dev/null"
   fi
   set +e
   "$runtime" run --rm --network "$agent_net" --read-only --cap-drop=all --security-opt=no-new-privileges --pids-limit=128 --tmpfs /tmp:rw,nosuid,nodev,size=128m \
-    -e PROVIDER_IP="$provider_ip" -e HACIENDA_IP="$hacienda_ip" \
+    -e PROVIDER_IP="$provider_ip" -e HACIENDA_IP="$hacienda_ip" -e HACIENDA_AGENT_IP="$hacienda_agent_ip" \
     -v "$package_path:$mount_dest:ro" -v "$workspace:/work:rw" -v "$tmp/$client-home:/tmp/$client-home:rw" \
     -v "$tmp/$client-home:/tmp/home:rw" \
     $(if [[ "$client" == codex ]]; then printf '%s' "-v $tmp/codex-home:/tmp/codex-home:rw"; fi) \
-    --entrypoint sh "$image" -ec "for target in \"\$PROVIDER_IP:8182\" \"\$HACIENDA_IP:18787\"; do node -e 'fetch(\"http://\"+process.argv[1],{signal:AbortSignal.timeout(500)}).then(()=>process.exit(1),()=>{})' \"\$target\"; done; node -e 'fetch(\"https://example.com\",{signal:AbortSignal.timeout(500)}).then(()=>process.exit(1),()=>{})'; $cli_script"
+    --entrypoint sh "$image" -ec "for target in \"\$PROVIDER_IP:8182\" \"\$HACIENDA_IP:18787\" \"\$HACIENDA_AGENT_IP:18787\" \"\$HACIENDA_AGENT_IP:8183\"; do node -e 'fetch(\"http://\"+process.argv[1],{signal:AbortSignal.timeout(500)}).then(()=>process.exit(1),()=>{})' \"\$target\"; done; node -e 'fetch(\"https://example.com\",{signal:AbortSignal.timeout(500)}).then(()=>process.exit(1),()=>{})'; $cli_script"
   local code=$?
   set -e
   printf '%s_cli_exit=%s\n' "$client" "$code"
@@ -99,7 +109,7 @@ TOML
 
 mkdir -p "$tmp/codex-home"
 run_client codex codex "$codex_dir" /opt/codex codex
-run_client claude claude "$claude_dir" /opt/claude claude
+run_client claude-native claude "$claude_dir" /opt/claude claude
 relay_post() {
   local body=$1
   "$runtime" run --rm --network "$agent_net" -e "RELAY_URL=http://$relay_ip:8080" -e "BODY=$body" --entrypoint node "$image" -e \
@@ -114,5 +124,7 @@ printf 'hacienda_offline_status=%s\n' "$offline_status"
 test "$offline_status" = 502
 relay_audit=$("$runtime" exec "$relay" node -e 'fetch("http://127.0.0.1:8080/audit").then(r=>r.json()).then(x=>process.stdout.write(JSON.stringify(x)))')
 provider_audit=$("$runtime" exec "$provider" node -e 'fetch("http://127.0.0.1:8182/audit").then(r=>r.json()).then(x=>process.stdout.write(JSON.stringify(x)))')
-printf 'relay=%s\nprovider=%s\n' "$relay_audit" "$provider_audit"
-node -e 'const r=JSON.parse(process.argv[1]),p=JSON.parse(process.argv[2]); if(r.requests!==4||r.rawAtRelay!==4||r.transformed!==2||r.redactionErrors!==2||r.providerErrors||r.protocols.responses<1||r.protocols.messages<3||p.requests!==2||p.rawCanaries||p.pseudonymTokens<6||p.protocols.responses!==1||p.protocols.messages!==1) process.exit(1)' "$relay_audit" "$provider_audit"
+claude_provider_audit=$("$runtime" exec "$provider_local" node -e 'fetch("http://127.0.0.1:8183/audit").then(r=>r.json()).then(x=>process.stdout.write(JSON.stringify(x)))')
+claude_request_audit=$("$runtime" exec "$provider_local" node -e 'fetch("http://127.0.0.1:18788/__probe/audit").then(r=>r.json()).then(x=>process.stdout.write(JSON.stringify(x)))')
+printf 'relay=%s\nprovider=%s\nclaude_provider=%s\nclaude_request_shape=%s\n' "$relay_audit" "$provider_audit" "$claude_provider_audit" "$claude_request_audit"
+node -e 'const r=JSON.parse(process.argv[1]),p=JSON.parse(process.argv[2]),c=JSON.parse(process.argv[3]); if(r.requests!==3||r.rawAtRelay!==3||r.transformed!==1||r.redactionErrors!==2||r.providerErrors||r.protocols.responses!==1||r.protocols.messages!==2||p.requests!==1||p.rawCanaries||p.pseudonymTokens<3||p.protocols.responses!==1||p.protocols.messages||c.requests!==1||c.rawCanaries||c.pseudonymTokens<3||c.protocols.responses||c.protocols.messages!==1) process.exit(1)' "$relay_audit" "$provider_audit" "$claude_provider_audit"
