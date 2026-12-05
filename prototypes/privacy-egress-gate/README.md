@@ -22,3 +22,15 @@ The script starts a loopback fake provider/gate and runs two isolated CLI sessio
 The prototype checks one native HTTP session path on the installed CLI. The container variant demonstrates Linux network-namespace and mount primitives, not Rune integration or a production supervisor. Its synthetic HMAC key is shared with the CLI/plugin process, so the signature is not a trust boundary against a compromised process or plugin. It does not call Hacienda, use OAuth, inspect real personal data, or cover WebSocket/stateless generation. A follow-up against the documented `POST /api/experimental/generate/text` route on v2.4.2 also stopped at `ModelNotFoundError`: the config endpoint showed the synthetic provider config, while `/api/provider` returned no registered providers. No request reached the fake gate, so stateless egress remains unverified; this is a model/provider registration mismatch in the probe setup, not evidence that the route is protected or bypasses the hook.
 
 Expected counters across both runs: the first has accepted requests and zero raw accepts; the second increases rejected and raw-rejected counts while raw-accepted stays zero. Temporary configuration, logs, session state, and generated server credentials are removed on exit.
+
+## Split-network relay probe
+
+To test an independent network boundary and a relay that owns transformation, run:
+
+```sh
+OPENCODE_BIN="$(command -v opencode)" bash prototypes/privacy-egress-gate/run-network-split.sh
+```
+
+The CLI runs on a Podman internal network shared only with the relay. A separate internal network connects the relay to the fake provider. The CLI probe cannot reach the provider's address or the public network; OpenCode sends two requests to the relay; the relay replaces the synthetic canary; the provider records two pseudonymized requests and zero raw canaries. The script removes its containers, networks, and temporary files.
+
+This demonstrates a Linux network topology where provider traffic can traverse a separate relay without a shared HMAC key. It is still only a synthetic marker replacement in the relay, not Hacienda redaction or coverage of all provider/request paths. The provider is another local container, so this does not prove live external egress through the relay. Rune launch, OAuth, CLI tools/MCP, files, WebSocket/stateless generation, host IPC, other OSes, and real PII remain unverified. Do not use matter data.
