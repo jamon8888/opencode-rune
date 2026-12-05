@@ -1,9 +1,17 @@
 import http from "node:http"
 
 const raw = ["Jean Dupont", "jean.dupont@example.test", "+33 6 12 34 56 78"]
-const state = { requests: 0, transformed: 0, rawAtRelay: 0, haciendaCalls: 0, redactionErrors: 0, providerErrors: 0, protocols: {}, authBearer: 0, accountId: 0, gatewayToken: 0 }
+const state = { requests: 0, transformed: 0, rawAtRelay: 0, haciendaCalls: 0, redactionErrors: 0, unsupportedMedia: 0, providerErrors: 0, protocols: {}, authBearer: 0, accountId: 0, gatewayToken: 0 }
 const textFields = new Set(["input", "instructions", "content", "text", "input_text", "system", "system_prompt", "prompt", "messages"])
 const containsRaw = (value) => raw.some((item) => value.includes(item))
+const mediaKey = /^(?:image(?:s|_url|_detail)?|input_image|file(?:_id)?|input_file|audio|input_audio|video|input_video)$/i
+
+function hasUnsupportedMedia(value) {
+  if (Array.isArray(value)) return value.some(hasUnsupportedMedia)
+  if (!value || typeof value !== "object") return false
+  if (typeof value.type === "string" && /^(?:input_image|input_audio|input_video|input_file)$/i.test(value.type)) return true
+  return Object.entries(value).some(([key, child]) => mediaKey.test(key) || hasUnsupportedMedia(child))
+}
 
 async function redact(value, key = "") {
   if (typeof value === "string") {
@@ -43,6 +51,10 @@ http.createServer(async (req, res) => {
   if (req.headers["x-hacienda-gateway-token"]) state.gatewayToken++
   state.protocols[protocol] = (state.protocols[protocol] || 0) + 1
   if (containsRaw(JSON.stringify(body))) state.rawAtRelay++
+  if (hasUnsupportedMedia(body)) {
+    state.unsupportedMedia++
+    return res.writeHead(415).end("unsupported media blocked")
+  }
   try {
     const clean = JSON.stringify(await redact(body))
     if (containsRaw(clean)) throw new Error("raw-marker-remains")
