@@ -1,7 +1,7 @@
 import http from "node:http"
 
 const raw = ["Jean Dupont", "jean.dupont@example.test", "+33 6 12 34 56 78"]
-const state = { requests: 0, rawCanaries: 0, pseudonymTokens: 0, protocols: {} }
+const state = { requests: 0, rawCanaries: 0, pseudonymTokens: 0, protocols: {}, authBearer: 0, accountId: 0, gatewayToken: 0 }
 const sendEvent = (res, event, data) => res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`)
 
 function streamResponse(path, res) {
@@ -33,6 +33,9 @@ http.createServer(async (req, res) => {
   for await (const chunk of req) chunks.push(chunk)
   const body = Buffer.concat(chunks).toString()
   state.requests++
+  if (req.headers.authorization?.startsWith("Bearer ")) state.authBearer++
+  if (req.headers["chatgpt-account-id"]) state.accountId++
+  if (req.headers["x-hacienda-gateway-token"]) state.gatewayToken++
   const protocol = req.url.endsWith("/responses") ? "responses" : "messages"
   state.protocols[protocol] = (state.protocols[protocol] || 0) + 1
   state.rawCanaries += raw.filter((item) => body.includes(item)).length

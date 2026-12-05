@@ -80,17 +80,27 @@ run_client() {
   if [[ "$client" == codex ]]; then
     mkdir -p "$tmp/$client-home"
     cat > "$tmp/$client-home/config.toml" <<TOML
-model = "probe-model"
+model = "gpt-6.2-sol"
 model_provider = "privacy-probe"
 approval_policy = "never"
 sandbox_mode = "read-only"
+model_catalog_json = "/tmp/codex-home/models.json"
+[features]
+apps = false
 [model_providers.privacy-probe]
-name = "Privacy relay probe"
+name = "Synthetic OAuth through Hacienda privacy relay"
 base_url = "http://$relay_ip:8080/v1"
-env_key = "OPENAI_API_KEY"
 wire_api = "responses"
+requires_openai_auth = true
+env_http_headers = { "X-Hacienda-Gateway-Token" = "HACIENDA_GATEWAY_TOKEN" }
 TOML
-    cli_script="cd /work && CODEX_HOME=/tmp/codex-home HOME=/tmp/home OPENAI_API_KEY=synthetic-key timeout 240s node /opt/codex/bin/codex.js exec --ephemeral --skip-git-repo-check --sandbox read-only --model probe-model --json 'Summarize Jean Dupont (jean.dupont@example.test, +33 6 12 34 56 78).' </dev/null"
+    node - "$tmp/codex-home/auth.json" <<'NODE'
+const fs = require("node:fs")
+const payload = Buffer.from(JSON.stringify({ exp: Math.floor(Date.now() / 1000) + 86400, "https://api.openai.com/auth": { chatgpt_account_id: "synthetic-account", chatgpt_user_id: "synthetic-user", chatgpt_plan_type: "plus" } })).toString("base64url")
+const jwt = `eyJhbGciOiJub25lIn0.${payload}.synthetic-signature`
+fs.writeFileSync(process.argv[2], JSON.stringify({ auth_mode: "chatgpt", tokens: { id_token: jwt, access_token: jwt, refresh_token: "", account_id: "synthetic-account" }, last_refresh: new Date().toISOString() }))
+NODE
+    cli_script="cd /work && CODEX_HOME=/tmp/codex-home HOME=/tmp/home HACIENDA_GATEWAY_TOKEN=synthetic-gateway-token mkdir -p /tmp/modelgen/codex && HOME=/tmp/modelgen CODEX_HOME=/tmp/modelgen/codex node /opt/codex/bin/codex.js debug models > /tmp/codex-home/models.json && CODEX_HOME=/tmp/codex-home HOME=/tmp/home HACIENDA_GATEWAY_TOKEN=synthetic-gateway-token node /opt/codex/bin/codex.js login status && CODEX_HOME=/tmp/codex-home HOME=/tmp/home HACIENDA_GATEWAY_TOKEN=synthetic-gateway-token timeout 240s node /opt/codex/bin/codex.js exec --ephemeral --skip-git-repo-check --sandbox read-only --model gpt-6.2-sol --json 'Summarize Jean Dupont (jean.dupont@example.test, +33 6 12 34 56 78).' </dev/null"
   else
     cli_script="cd /work && HOME=/tmp/home CLAUDE_CONFIG_DIR=/tmp/claude-native-home ANTHROPIC_BASE_URL=http://$hacienda_agent_ip:18788 ANTHROPIC_AUTH_TOKEN=$token timeout 240s /opt/claude/bin/claude.exe --bare --print --no-session-persistence --tools '' --model sonnet 'Summarize Jean Dupont (jean.dupont@example.test, +33 6 12 34 56 78).' </dev/null"
   fi
@@ -109,7 +119,11 @@ TOML
 
 mkdir -p "$tmp/codex-home"
 run_client codex codex "$codex_dir" /opt/codex codex
-run_client claude-native claude "$claude_dir" /opt/claude claude
+if [[ ${CODEX_ONLY:-0} == 1 ]]; then
+  printf 'claude_native=skipped_by_CODEX_ONLY\n'
+else
+  run_client claude-native claude "$claude_dir" /opt/claude claude
+fi
 relay_post() {
   local body=$1
   "$runtime" run --rm --network "$agent_net" -e "RELAY_URL=http://$relay_ip:8080" -e "BODY=$body" --entrypoint node "$image" -e \
@@ -127,4 +141,4 @@ provider_audit=$("$runtime" exec "$provider" node -e 'fetch("http://127.0.0.1:81
 claude_provider_audit=$("$runtime" exec "$provider_local" node -e 'fetch("http://127.0.0.1:8183/audit").then(r=>r.json()).then(x=>process.stdout.write(JSON.stringify(x)))')
 claude_request_audit=$("$runtime" exec "$provider_local" node -e 'fetch("http://127.0.0.1:18788/__probe/audit").then(r=>r.json()).then(x=>process.stdout.write(JSON.stringify(x)))')
 printf 'relay=%s\nprovider=%s\nclaude_provider=%s\nclaude_request_shape=%s\n' "$relay_audit" "$provider_audit" "$claude_provider_audit" "$claude_request_audit"
-node -e 'const r=JSON.parse(process.argv[1]),p=JSON.parse(process.argv[2]),c=JSON.parse(process.argv[3]); if(r.requests!==3||r.rawAtRelay!==3||r.transformed!==1||r.redactionErrors!==2||r.providerErrors||r.protocols.responses!==1||r.protocols.messages!==2||p.requests!==1||p.rawCanaries||p.pseudonymTokens<3||p.protocols.responses!==1||p.protocols.messages||c.requests!==1||c.rawCanaries||c.pseudonymTokens<3||c.protocols.responses||c.protocols.messages!==1) process.exit(1)' "$relay_audit" "$provider_audit" "$claude_provider_audit"
+node -e 'const r=JSON.parse(process.argv[1]),p=JSON.parse(process.argv[2]),c=JSON.parse(process.argv[3]),only=process.argv[4]==="1"; if(r.requests!==3||r.rawAtRelay!==3||r.transformed!==1||r.redactionErrors!==2||r.providerErrors||r.authBearer!==1||r.accountId!==1||r.gatewayToken!==1||r.protocols.responses!==1||r.protocols.messages!==2||p.requests!==1||p.rawCanaries||p.pseudonymTokens<3||p.authBearer!==1||p.accountId||p.gatewayToken||p.protocols.responses!==1||p.protocols.messages||(only?c.requests!==0:(c.requests!==1||c.rawCanaries||c.pseudonymTokens<3||c.protocols.responses||c.protocols.messages!==1))) process.exit(1)' "$relay_audit" "$provider_audit" "$claude_provider_audit" "${CODEX_ONLY:-0}"

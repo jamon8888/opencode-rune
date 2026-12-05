@@ -1,7 +1,7 @@
 import http from "node:http"
 
 const raw = ["Jean Dupont", "jean.dupont@example.test", "+33 6 12 34 56 78"]
-const state = { requests: 0, transformed: 0, rawAtRelay: 0, haciendaCalls: 0, redactionErrors: 0, providerErrors: 0, protocols: {} }
+const state = { requests: 0, transformed: 0, rawAtRelay: 0, haciendaCalls: 0, redactionErrors: 0, providerErrors: 0, protocols: {}, authBearer: 0, accountId: 0, gatewayToken: 0 }
 const textFields = new Set(["input", "instructions", "content", "text", "input_text", "system", "system_prompt", "prompt", "messages"])
 const containsRaw = (value) => raw.some((item) => value.includes(item))
 
@@ -38,6 +38,9 @@ http.createServer(async (req, res) => {
   let body
   try { body = JSON.parse(Buffer.concat(chunks).toString()) } catch { return res.writeHead(400).end() }
   state.requests++
+  if (req.headers.authorization?.startsWith("Bearer ")) state.authBearer++
+  if (req.headers["chatgpt-account-id"]) state.accountId++
+  if (req.headers["x-hacienda-gateway-token"]) state.gatewayToken++
   state.protocols[protocol] = (state.protocols[protocol] || 0) + 1
   if (containsRaw(JSON.stringify(body))) state.rawAtRelay++
   try {
