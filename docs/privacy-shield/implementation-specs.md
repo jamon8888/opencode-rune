@@ -54,6 +54,13 @@ Open each ticket only when its dependencies are satisfied. Keep provider and pla
 
 **Out of scope:** returning original names to a model, cloud vector stores, and claims that pseudonymized facts are non-confidential.
 
+**Feasibility checked against Hacienda Engine (2026-12-05):**
+
+- `crates/hacienda-rag/src/backends/lancedb.rs` already provides durable embedded LanceDB, hybrid retrieval, and document deletion. Its chunk schema stores content, dense/sparse/multi-vector embeddings, metadata, dossier IDs, and version references. No encryption boundary is implemented in this RAG adapter; deleting rows alone is not secure erasure evidence.
+- `apps/hacienda-secrecy-client/src-tauri/src/local_vault.rs` and `vault_integration.rs` encrypt original blobs and keep the SQLite catalogue separate from ciphertext. This does not encrypt or wrap the LanceDB index, and its current key resolver is a vault-level key rather than a per-matter RAG key boundary.
+- Therefore, PS-2 cannot be satisfied by selecting the existing LanceDB backend or reusing the secrecy-client vault as-is. First choose the threat model and key lifecycle, then implement or integrate authenticated encryption for every persisted RAG artifact and verify deletion/backup/restore behavior. Keep exact and semantic retrieval local; do not point embeddings or reranking at a hosted service.
+- The reviewed repository paths are evidence for design only. This is not a claim that the current Hacienda RAG is safe for privileged matter data.
+
 ### PS-3 — Add Rune matter supervisor and fail-closed lifecycle
 
 **Part of:** Wayfinder #2, gates M1–M2
