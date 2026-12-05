@@ -1,0 +1,7 @@
+scripts:
+  setup: |
+    #!/usr/bin/env bash
+    set -euo pipefail
+    basemind scan --root . --quiet
+    codemap generate --root .
+setupAgentStartupPolicy: wait-for-setup
