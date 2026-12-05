@@ -34,7 +34,7 @@ cleanup() {
 }
 trap cleanup EXIT
 test -x "$hacienda_bin" && test -f "$model_dir/model.safetensors"
-cp "$root/cli-hacienda-relay.mjs" "$root/cli-hacienda-provider.mjs" "$root/hacienda-loopback-proxy.mjs" "$root/hacienda-roundtrip-probe.mjs" "$root/codex-two-turns.sh" "$root/codex-media-probe.sh" "$tmp/"
+cp "$root/cli-hacienda-relay.mjs" "$root/cli-hacienda-provider.mjs" "$root/hacienda-loopback-proxy.mjs" "$root/hacienda-roundtrip-probe.mjs" "$root/codex-two-turns.sh" "$root/codex-media-probe.sh" "$root/codex-tool-probe.sh" "$tmp/"
 printf '%s' 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=' | base64 -d > "$tmp/synthetic.png"
 cat > "$tmp/hacienda.json" <<JSON
 {"auth":{"enabled":true,"resolver":"memory","static_tokens":[{"id":"probe","token":"$token","principal_id":"probe","capabilities":["documents:process"]},{"id":"reveal-probe","token":"$reveal_token","principal_id":"probe","capabilities":["documents:process","pii:reveal"]}]},"pii":{"redaction":{"mode":"pseudonymize","key_id":"k1"},"model":{"enabled":true,"model_dir":"/models","model_id":"fastino/gliner2-privacy-filter-PII-multi"}}}
@@ -102,7 +102,7 @@ const payload = Buffer.from(JSON.stringify({ exp: Math.floor(Date.now() / 1000) 
 const jwt = `eyJhbGciOiJub25lIn0.${payload}.synthetic-signature`
 fs.writeFileSync(process.argv[2], JSON.stringify({ auth_mode: "chatgpt", tokens: { id_token: jwt, access_token: jwt, refresh_token: "", account_id: "synthetic-account" }, last_refresh: new Date().toISOString() }))
 NODE
-    cli_script="cd /work && CODEX_HOME=/tmp/codex-home HOME=/tmp/home HACIENDA_GATEWAY_TOKEN=synthetic-gateway-token sh /probe/codex-two-turns.sh && CODEX_HOME=/tmp/codex-home HOME=/tmp/home sh /probe/codex-media-probe.sh"
+    cli_script="cd /work && CODEX_HOME=/tmp/codex-home HOME=/tmp/home HACIENDA_GATEWAY_TOKEN=synthetic-gateway-token sh /probe/codex-two-turns.sh && CODEX_HOME=/tmp/codex-home HOME=/tmp/home sh /probe/codex-media-probe.sh && CODEX_HOME=/tmp/codex-home HOME=/tmp/home sh /probe/codex-tool-probe.sh"
   else
     cli_script="cd /work && HOME=/tmp/home CLAUDE_CONFIG_DIR=/tmp/claude-native-home ANTHROPIC_BASE_URL=http://$relay_ip:8080 ANTHROPIC_AUTH_TOKEN=synthetic-claude-key timeout 240s /opt/claude/bin/claude.exe --bare --print --no-session-persistence --tools '' --model sonnet 'Summarize Jean Dupont (jean.dupont@example.test, +33 6 12 34 56 78).' </dev/null"
   fi
@@ -111,7 +111,7 @@ NODE
     -e PROVIDER_IP="$provider_ip" -e HACIENDA_IP="$hacienda_ip" -e HACIENDA_AGENT_IP="$hacienda_agent_ip" \
     -v "$package_path:$mount_dest:ro" -v "$workspace:/work:rw" -v "$tmp/$client-home:/tmp/$client-home:rw" \
     -v "$tmp/$client-home:/tmp/home:rw" \
-    $(if [[ "$client" == codex ]]; then printf '%s' "-v $tmp/codex-home:/tmp/codex-home:rw -v $tmp/codex-two-turns.sh:/probe/codex-two-turns.sh:ro -v $tmp/codex-media-probe.sh:/probe/codex-media-probe.sh:ro -v $tmp/synthetic.png:/probe/synthetic.png:ro"; fi) \
+    $(if [[ "$client" == codex ]]; then printf '%s' "-v $tmp/codex-home:/tmp/codex-home:rw -v $tmp/codex-two-turns.sh:/probe/codex-two-turns.sh:ro -v $tmp/codex-media-probe.sh:/probe/codex-media-probe.sh:ro -v $tmp/codex-tool-probe.sh:/probe/codex-tool-probe.sh:ro -v $tmp/synthetic.png:/probe/synthetic.png:ro"; fi) \
     --entrypoint sh "$image" -ec "for target in \"\$PROVIDER_IP:8182\" \"\$HACIENDA_IP:18787\" \"\$HACIENDA_AGENT_IP:18787\" \"\$HACIENDA_AGENT_IP:8183\"; do node -e 'fetch(\"http://\"+process.argv[1],{signal:AbortSignal.timeout(500)}).then(()=>process.exit(1),()=>{})' \"\$target\"; done; node -e 'fetch(\"https://example.com\",{signal:AbortSignal.timeout(500)}).then(()=>process.exit(1),()=>{})'; $cli_script"
   local code=$?
   set -e
@@ -150,4 +150,4 @@ provider_audit=$("$runtime" exec "$provider" node -e 'fetch("http://127.0.0.1:81
 claude_provider_audit=$("$runtime" exec "$provider_local" node -e 'fetch("http://127.0.0.1:8183/audit").then(r=>r.json()).then(x=>process.stdout.write(JSON.stringify(x)))')
 claude_request_audit=$("$runtime" exec "$provider_local" node -e 'fetch("http://127.0.0.1:18788/__probe/audit").then(r=>r.json()).then(x=>process.stdout.write(JSON.stringify(x)))')
 printf 'relay=%s\nprovider=%s\nclaude_provider=%s\nclaude_request_shape=%s\n' "$relay_audit" "$provider_audit" "$claude_provider_audit" "$claude_request_audit"
-node -e 'const r=JSON.parse(process.argv[1]),p=JSON.parse(process.argv[2]),c=JSON.parse(process.argv[3]); if(r.requests<6||r.rawAtRelay<5||r.transformed<3||r.haciendaCalls<19||r.redactionErrors!==2||r.unsupportedMedia<1||r.providerErrors||r.authBearer<2||r.accountId<2||r.gatewayToken<2||r.protocols.responses<2||r.protocols.messages<3||p.requests<3||p.rawCanaries||p.pseudonymTokens<35||p.pseudonymizedRequests<3||p.contextAliasPreserved<1||p.authBearer<3||p.accountId||p.gatewayToken||p.protocols.responses!==2||p.protocols.messages<1||c.requests!==0) process.exit(1)' "$relay_audit" "$provider_audit" "$claude_provider_audit"
+node -e 'const r=JSON.parse(process.argv[1]),p=JSON.parse(process.argv[2]),c=JSON.parse(process.argv[3]); if(r.requests<8||r.rawAtRelay<7||r.transformed<5||r.haciendaCalls<21||r.redactionErrors!==2||r.unsupportedMedia<1||r.providerErrors||r.authBearer<3||r.accountId<3||r.gatewayToken<3||r.protocols.responses<4||r.protocols.messages<3||p.requests<5||p.rawCanaries||p.pseudonymTokens<35||p.pseudonymizedRequests<5||p.contextAliasPreserved<1||p.toolCalls!==1||p.toolResults!==1||p.authBearer<5||p.accountId||p.gatewayToken||p.protocols.responses<4||p.protocols.messages<1||c.requests!==0) process.exit(1)' "$relay_audit" "$provider_audit" "$claude_provider_audit"

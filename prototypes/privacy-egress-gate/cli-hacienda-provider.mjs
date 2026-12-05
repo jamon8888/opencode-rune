@@ -2,7 +2,7 @@ import http from "node:http"
 import { createHash } from "node:crypto"
 
 const raw = ["Jean Dupont", "jean.dupont@example.test", "+33 6 12 34 56 78"]
-const state = { requests: 0, rawCanaries: 0, pseudonymTokens: 0, protocols: {}, authBearer: 0, accountId: 0, gatewayToken: 0, pseudonymizedRequests: 0, contextAliasPreserved: 0 }
+const state = { requests: 0, rawCanaries: 0, pseudonymTokens: 0, protocols: {}, authBearer: 0, accountId: 0, gatewayToken: 0, pseudonymizedRequests: 0, contextAliasPreserved: 0, toolCalls: 0, toolResults: 0 }
 const sendEvent = (res, event, data) => res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`)
 
 function streamResponse(path, res, answer = "OK") {
@@ -28,6 +28,22 @@ function streamResponse(path, res, answer = "OK") {
   sendEvent(res, "message_stop", { type: "message_stop" })
 }
 
+function streamExecCommand(res) {
+  const item = {
+    id: "fc-tool-probe",
+    type: "function_call",
+    call_id: "call-tool-probe",
+    name: "exec_command",
+    arguments: JSON.stringify({ cmd: "printf '%s\\n' 'Jean Dupont, jean.dupont@example.test, +33 6 12 34 56 78'" }),
+  }
+  sendEvent(res, "response.created", { type: "response.created", response: { id: "resp-tool-probe", object: "response", status: "in_progress", output: [] } })
+  sendEvent(res, "response.output_item.added", { type: "response.output_item.added", output_index: 0, item: { ...item, arguments: "" } })
+  sendEvent(res, "response.function_call_arguments.delta", { type: "response.function_call_arguments.delta", item_id: item.id, output_index: 0, delta: item.arguments })
+  sendEvent(res, "response.function_call_arguments.done", { type: "response.function_call_arguments.done", item_id: item.id, output_index: 0, arguments: item.arguments })
+  sendEvent(res, "response.output_item.done", { type: "response.output_item.done", output_index: 0, item })
+  sendEvent(res, "response.completed", { type: "response.completed", response: { id: "resp-tool-probe", object: "response", status: "completed", output: [item] } })
+}
+
 http.createServer(async (req, res) => {
   if (req.url === "/audit") {
     const { firstAliasHash, ...audit } = state
@@ -36,6 +52,8 @@ http.createServer(async (req, res) => {
   const chunks = []
   for await (const chunk of req) chunks.push(chunk)
   const body = Buffer.concat(chunks).toString()
+  let payload
+  try { payload = JSON.parse(body) } catch { return res.writeHead(400).end() }
   state.requests++
   if (req.headers.authorization?.startsWith("Bearer ")) state.authBearer++
   if (req.headers["chatgpt-account-id"]) state.accountId++
@@ -50,7 +68,16 @@ http.createServer(async (req, res) => {
   if (state.requests === 1 && aliases[0]) state.firstAliasHash = fingerprint(aliases[0])
   if (state.requests > 1 && state.firstAliasHash && aliases.some((alias) => fingerprint(alias) === state.firstAliasHash)) state.contextAliasPreserved++
   if (raw.some((item) => body.includes(item))) return res.writeHead(403).end("raw canary received")
+  if (protocol === "responses" && state.requests === 3) {
+    state.toolCalls++
+    res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" })
+    streamExecCommand(res)
+    return res.end()
+  }
+  if (protocol === "responses" && state.requests === 4 && Array.isArray(payload.input) && payload.input.some((item) => item.type === "function_call_output")) {
+    state.toolResults++
+  }
   res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" })
-  streamResponse(new URL(req.url, "http://provider").pathname, res, aliases[0] || "OK")
+  streamResponse(new URL(req.url, "http://provider").pathname, res, state.requests === 4 ? "TOOL_RESULT_REDACTED" : aliases[0] || "OK")
   res.end()
 }).listen(Number(process.env.PORT) || 8182, process.env.PROVIDER_BIND || "0.0.0.0")
