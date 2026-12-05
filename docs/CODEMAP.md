@@ -1,4 +1,4 @@
-<!-- codemap:fingerprint:0ae76d03fe6c6fb13e5614303bd57cfe4a0c35cf8bd360702069fda69b75c0ae -->
+<!-- codemap:fingerprint:58ba1c91f8f2ade2d19d08378577229e5066b36e2c897a9ef328c7bdb817c31d -->
 # Code map — integration
 
 > **Generated file.** Rebuilt from the working tree and the basemind index by
@@ -113,6 +113,8 @@
 
 ### Recent commits (top 10)
 
+- `a5b96d292625` docs: record synthetic OAuth Hacienda PII probe
+- `f5981077603f` docs: refresh code map
 - `386c80d3ca78` docs: clarify Codex credential transit boundary
 - `8d73445da09a` docs: refresh code map
 - `93b86adf4629` docs: update Codex egress gate evidence
@@ -121,5 +123,3 @@
 - `d41b543415f8` docs: correct Codex OAuth probe conclusion
 - `88424c0b069f` docs: refresh code map
 - `c5df8b064dcc` docs: qualify Codex OAuth route runtime evidence
-- `d5380da5c7b5` docs: refresh code map
-- `736d981fa73e` docs: document Codex OAuth gateway feasibility
