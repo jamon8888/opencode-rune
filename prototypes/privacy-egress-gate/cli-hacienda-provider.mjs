@@ -2,7 +2,7 @@ import http from "node:http"
 import { createHash } from "node:crypto"
 
 const raw = ["Jean Dupont", "jean.dupont@example.test", "+33 6 12 34 56 78"]
-const state = { requests: 0, rawCanaries: 0, pseudonymTokens: 0, protocols: {}, authBearer: 0, accountId: 0, gatewayToken: 0, pseudonymizedRequests: 0, contextAliasPreserved: 0, toolCalls: 0, toolResults: 0 }
+const state = { requests: 0, rawCanaries: 0, pseudonymTokens: 0, protocols: {}, authBearer: 0, accountId: 0, gatewayToken: 0, pseudonymizedRequests: 0, contextAliasPreserved: 0, toolCalls: 0, toolResults: 0, claudeToolCalls: 0, claudeToolResults: 0 }
 const sendEvent = (res, event, data) => res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`)
 
 function streamResponse(path, res, answer = "OK") {
@@ -44,6 +44,17 @@ function streamExecCommand(res) {
   sendEvent(res, "response.completed", { type: "response.completed", response: { id: "resp-tool-probe", object: "response", status: "completed", output: [item] } })
 }
 
+function streamBashToolUse(res) {
+  const id = "toolu-claude-probe"
+  const argumentsJson = JSON.stringify({ command: "printf 'Jean Dupont, jean.dupont@example.test, +33 6 12 34 56 78'" })
+  sendEvent(res, "message_start", { type: "message_start", message: { id: "msg-claude-tool", type: "message", role: "assistant", model: "claude-sonnet-5-5", content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 1, output_tokens: 0 } } })
+  sendEvent(res, "content_block_start", { type: "content_block_start", index: 0, content_block: { type: "tool_use", id, name: "Bash", input: {} } })
+  sendEvent(res, "content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: argumentsJson } })
+  sendEvent(res, "content_block_stop", { type: "content_block_stop", index: 0 })
+  sendEvent(res, "message_delta", { type: "message_delta", delta: { stop_reason: "tool_use", stop_sequence: null }, usage: { output_tokens: 1 } })
+  sendEvent(res, "message_stop", { type: "message_stop" })
+}
+
 http.createServer(async (req, res) => {
   if (req.url === "/audit") {
     const { firstAliasHash, ...audit } = state
@@ -77,7 +88,15 @@ http.createServer(async (req, res) => {
   if (protocol === "responses" && state.requests === 4 && Array.isArray(payload.input) && payload.input.some((item) => item.type === "function_call_output")) {
     state.toolResults++
   }
+  const claudeToolResult = protocol === "messages" && Array.isArray(payload.messages) && payload.messages.some((message) => Array.isArray(message.content) && message.content.some((block) => block.type === "tool_result"))
+  if (protocol === "messages" && body.includes("synthetic matter details") && !claudeToolResult) {
+    state.claudeToolCalls++
+    res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" })
+    streamBashToolUse(res)
+    return res.end()
+  }
+  if (claudeToolResult) state.claudeToolResults++
   res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" })
-  streamResponse(new URL(req.url, "http://provider").pathname, res, state.requests === 4 ? "TOOL_RESULT_REDACTED" : aliases[0] || "OK")
+  streamResponse(new URL(req.url, "http://provider").pathname, res, claudeToolResult || state.requests === 4 ? "TOOL_RESULT_REDACTED" : aliases[0] || "OK")
   res.end()
 }).listen(Number(process.env.PORT) || 8182, process.env.PROVIDER_BIND || "0.0.0.0")

@@ -1,9 +1,16 @@
 import http from "node:http"
 
 const raw = ["Jean Dupont", "jean.dupont@example.test", "+33 6 12 34 56 78"]
-const state = { requests: 0, transformed: 0, rawAtRelay: 0, haciendaCalls: 0, redactionErrors: 0, unsupportedMedia: 0, providerErrors: 0, protocols: {}, authBearer: 0, accountId: 0, gatewayToken: 0 }
-const textFields = new Set(["input", "instructions", "content", "text", "input_text", "system", "system_prompt", "prompt", "messages", "output", "arguments"])
+const state = { requests: 0, transformed: 0, rawAtRelay: 0, haciendaCalls: 0, redactionErrors: 0, unredactedCanaryFields: {}, haciendaStatuses: {}, unsupportedMedia: 0, providerErrors: 0, protocols: {}, authBearer: 0, accountId: 0, gatewayToken: 0 }
+const textFields = new Set(["input", "instructions", "content", "text", "input_text", "system", "system_prompt", "prompt", "messages", "output", "arguments", "command"])
 const containsRaw = (value) => raw.some((item) => value.includes(item))
+function unredactedFields(value, path = "$", found = {}) {
+  if (typeof value === "string") {
+    for (const marker of raw) if (value.includes(marker)) found[path] = (found[path] || 0) + 1
+  } else if (Array.isArray(value)) value.forEach((child, index) => unredactedFields(child, `${path}[${index}]`, found))
+  else if (value && typeof value === "object") Object.entries(value).forEach(([key, child]) => unredactedFields(child, `${path}.${key}`, found))
+  return found
+}
 const mediaKey = /^(?:image(?:s|_url|_detail)?|input_image|file(?:_id)?|input_file|audio|input_audio|video|input_video)$/i
 
 function hasUnsupportedMedia(value) {
@@ -23,7 +30,8 @@ async function redact(value, key = "") {
       body: JSON.stringify({ text: value }),
       signal: AbortSignal.timeout(240_000),
     })
-    if (!response.ok) throw new Error("hacienda-refused")
+    state.haciendaStatuses[response.status] = (state.haciendaStatuses[response.status] || 0) + 1
+    if (!response.ok) throw new Error(`hacienda-refused-${response.status}`)
     const result = await response.json()
     if (typeof result.redacted_text !== "string" || containsRaw(result.redacted_text)) throw new Error("hacienda-invalid-result")
     return result.redacted_text
@@ -56,8 +64,13 @@ http.createServer(async (req, res) => {
     return res.writeHead(415).end("unsupported media blocked")
   }
   try {
-    const clean = JSON.stringify(await redact(body))
-    if (containsRaw(clean)) throw new Error("raw-marker-remains")
+    const redacted = await redact(body)
+    const remaining = unredactedFields(redacted)
+    if (Object.keys(remaining).length) {
+      for (const [path, count] of Object.entries(remaining)) state.unredactedCanaryFields[path] = (state.unredactedCanaryFields[path] || 0) + count
+      throw new Error("raw-marker-remains")
+    }
+    const clean = JSON.stringify(redacted)
     const upstream = await fetch(`${process.env.PROVIDER_URL}${req.url}`, { method: "POST", headers: { "content-type": "application/json", authorization: "Bearer synthetic" }, body: clean })
     if (!upstream.ok) throw new Error("provider-refused")
     state.transformed++

@@ -26,6 +26,7 @@ cleanup() {
   local code=$?
   if [[ $code -ne 0 ]]; then
     for container in "$relay" "$provider" "$hacienda" "$provider_local"; do "$runtime" logs "$container" 2>&1 || true; done
+    "$runtime" exec "$relay" node -e 'fetch("http://127.0.0.1:8080/audit").then(r=>r.json()).then(x=>process.stderr.write(JSON.stringify(x)))' 2>&1 || true
     "$runtime" exec "$provider_local" node -e 'fetch("http://127.0.0.1:18788/__probe/audit").then(r=>r.json()).then(x=>process.stderr.write(JSON.stringify(x)))' 2>&1 || true
   fi
   "$runtime" rm -f "$relay" "$hacienda_proxy" "$provider_local" "$provider" "$hacienda" >/dev/null 2>&1 || true
@@ -104,7 +105,7 @@ fs.writeFileSync(process.argv[2], JSON.stringify({ auth_mode: "chatgpt", tokens:
 NODE
     cli_script="cd /work && CODEX_HOME=/tmp/codex-home HOME=/tmp/home HACIENDA_GATEWAY_TOKEN=synthetic-gateway-token sh /probe/codex-two-turns.sh && CODEX_HOME=/tmp/codex-home HOME=/tmp/home sh /probe/codex-media-probe.sh && CODEX_HOME=/tmp/codex-home HOME=/tmp/home sh /probe/codex-tool-probe.sh"
   else
-    cli_script="cd /work && HOME=/tmp/home CLAUDE_CONFIG_DIR=/tmp/claude-native-home ANTHROPIC_BASE_URL=http://$relay_ip:8080 ANTHROPIC_AUTH_TOKEN=synthetic-claude-key timeout 240s /opt/claude/bin/claude.exe --bare --print --no-session-persistence --tools '' --model sonnet 'Summarize Jean Dupont (jean.dupont@example.test, +33 6 12 34 56 78).' </dev/null"
+    cli_script="cd /work && HOME=/tmp/home CLAUDE_CONFIG_DIR=/tmp/claude-native-home ANTHROPIC_BASE_URL=http://$relay_ip:8080 ANTHROPIC_AUTH_TOKEN=synthetic-claude-key timeout 60s /opt/claude/bin/claude.exe --bare --print --no-session-persistence --tools '' --model sonnet 'Summarize Jean Dupont (jean.dupont@example.test, +33 6 12 34 56 78).' </dev/null && HOME=/tmp/home CLAUDE_CONFIG_DIR=/tmp/claude-native-home ANTHROPIC_BASE_URL=http://$relay_ip:8080 ANTHROPIC_AUTH_TOKEN=synthetic-claude-key timeout 60s /opt/claude/bin/claude.exe --bare --print --no-session-persistence --tools Bash --allowedTools 'Bash(printf *)' --model sonnet 'Summarize synthetic matter details for Jean Dupont.' </dev/null"
   fi
   set +e
   "$runtime" run --rm --network "$agent_net" --read-only --cap-drop=all --security-opt=no-new-privileges --pids-limit=128 --tmpfs /tmp:rw,nosuid,nodev,size=128m \
@@ -120,7 +121,11 @@ NODE
 }
 
 mkdir -p "$tmp/codex-home"
-run_client codex codex "$codex_dir" /opt/codex codex
+if [[ ${CLAUDE_ONLY:-0} == 1 ]]; then
+  printf 'codex=skipped_by_CLAUDE_ONLY\n'
+else
+  run_client codex codex "$codex_dir" /opt/codex codex
+fi
 if [[ ${CODEX_ONLY:-0} == 1 ]]; then
   printf 'claude_native=skipped_by_CODEX_ONLY\n'
 else
@@ -150,4 +155,4 @@ provider_audit=$("$runtime" exec "$provider" node -e 'fetch("http://127.0.0.1:81
 claude_provider_audit=$("$runtime" exec "$provider_local" node -e 'fetch("http://127.0.0.1:8183/audit").then(r=>r.json()).then(x=>process.stdout.write(JSON.stringify(x)))')
 claude_request_audit=$("$runtime" exec "$provider_local" node -e 'fetch("http://127.0.0.1:18788/__probe/audit").then(r=>r.json()).then(x=>process.stdout.write(JSON.stringify(x)))')
 printf 'relay=%s\nprovider=%s\nclaude_provider=%s\nclaude_request_shape=%s\n' "$relay_audit" "$provider_audit" "$claude_provider_audit" "$claude_request_audit"
-node -e 'const r=JSON.parse(process.argv[1]),p=JSON.parse(process.argv[2]),c=JSON.parse(process.argv[3]); if(r.requests<8||r.rawAtRelay<7||r.transformed<5||r.haciendaCalls<21||r.redactionErrors!==2||r.unsupportedMedia<1||r.providerErrors||r.authBearer<3||r.accountId<3||r.gatewayToken<3||r.protocols.responses<4||r.protocols.messages<3||p.requests<5||p.rawCanaries||p.pseudonymTokens<35||p.pseudonymizedRequests<5||p.contextAliasPreserved<1||p.toolCalls!==1||p.toolResults!==1||p.authBearer<5||p.accountId||p.gatewayToken||p.protocols.responses<4||p.protocols.messages<1||c.requests!==0) process.exit(1)' "$relay_audit" "$provider_audit" "$claude_provider_audit"
+node -e 'const r=JSON.parse(process.argv[1]),p=JSON.parse(process.argv[2]),c=JSON.parse(process.argv[3]),claudeOnly=process.argv[4]==="1"; const fail=claudeOnly?(r.requests<4||r.transformed<1||r.redactionErrors<2||p.requests<2||p.rawCanaries||p.claudeToolCalls!==1||p.claudeToolResults<1||c.requests!==0):(r.requests<8||r.rawAtRelay<7||r.transformed<5||r.haciendaCalls<21||r.redactionErrors!==2||r.unsupportedMedia<1||r.providerErrors||r.authBearer<3||r.accountId<3||r.gatewayToken<3||r.protocols.responses<4||r.protocols.messages<3||p.requests<5||p.rawCanaries||p.pseudonymTokens<35||p.pseudonymizedRequests<5||p.contextAliasPreserved<1||p.toolCalls!==1||p.toolResults!==1||p.authBearer<5||p.accountId||p.gatewayToken||p.protocols.responses<4||p.protocols.messages<1||c.requests!==0);if(fail)process.exit(1)' "$relay_audit" "$provider_audit" "$claude_provider_audit" "${CLAUDE_ONLY:-0}"
