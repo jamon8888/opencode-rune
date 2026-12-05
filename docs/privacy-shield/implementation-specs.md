@@ -4,7 +4,7 @@ These specs turn Wayfinder #2 and research issues #11–#14 into bounded enginee
 
 ## Release gates
 
-Keep implementation tickets blocked until their listed gates are met. A pseudonymized passage can still disclose privileged facts or identify a person. No detector, sandbox, or provider route proves zero risk.
+Release gates control enabling protected mode and real-matter use; they do not prevent opening or tracking bounded engineering tickets. Record unmet engineering prerequisites as issue dependencies and keep affected tickets blocked until those dependencies pass. Synthetic-only development may proceed where the ticket allows it. A pseudonymized passage can still disclose privileged facts or identify a person. No detector, sandbox, or provider route proves zero risk.
 
 | Gate | Evidence required | Current result |
 | --- | --- | --- |
@@ -12,12 +12,13 @@ Keep implementation tickets blocked until their listed gates are met. A pseudony
 | M1 — Hacienda and local RAG | Reviewed/merged protected DTO fix; legacy versions audited; local durable encrypted per-matter index, deletion and restore behavior demonstrated | Partial. Hacienda candidate works in a local worktree and passes text/OCR runtime checks; it is unpublished. Durable RAG, legacy content disposition, and production key/storage lifecycle are not verified. |
 | M2 — process confinement | Rune-managed launch on each supported OS; original and neighbor files inaccessible; tools/MCP and network policy enforced; failure blocks launch | Not met. Linux Podman proves a read-only mirror and absent original, but both CLIs sent a raw prompt canary to a loopback fake provider. Rune does not launch this profile. |
 | M3 — provider egress | Provider-specific, end-to-end Rune capture for every enabled transport and auxiliary call; no direct fallback; unsupported routes refused | Not met. Custom Codex/Claude endpoints route SSE but receive the raw canary. Auxiliary calls and several bypass surfaces remain untested. |
+| M4 — independent review and synthetic pilot | Independent reviewer reproduces supported-path and bypass checks from a clean install; threat model, incident response, revocation, purge, backup/restore, and rollback are exercised; UI/docs state limitations accurately; firm and supplier approval are recorded before any real-matter pilot | Not met. M0–M3 are unmet, and no independent review or end-to-end pilot has occurred. |
 
-M0 is a human/legal gate; software work cannot satisfy it. Until M0–M3 pass, ship no feature labeled protected and run only synthetic data.
+M0 is a human/legal gate; software work cannot satisfy it. M0 approval is required before using an actual provider account or real matter data. All M0–M4 gates must pass before a protected pilot handles real matter data; until then, use synthetic data only and ship no feature labeled protected.
 
 ## Draft tickets
 
-Open each ticket only when its dependencies are satisfied. Keep provider and platform tickets separate so a partial result cannot be mistaken for universal coverage.
+Open bounded tickets once their scope and dependencies are reviewed, even when a prerequisite is unmet; use issue dependencies to make blocked work explicit. Keep provider and platform tickets separate so a partial result cannot be mistaken for universal coverage.
 
 ### PS-1 — Review and publish Hacienda protected document contract
 
@@ -86,7 +87,7 @@ Open each ticket only when its dependencies are satisfied. Keep provider and pla
 ### PS-4 — Mediate Codex requests under an approved auth route
 
 **Part of:** Wayfinder #2, gate M3
-**Depends on:** M0 Codex approval; PS-3; a documented Codex route that does not violate the chosen token-ownership policy
+**Depends on:** PS-3; a documented Codex route that does not violate the chosen token-ownership policy. M0 approval is required before testing with an actual account or real data; fake-provider work may use synthetic data before then.
 
 **Acceptance criteria**
 
@@ -102,7 +103,7 @@ Open each ticket only when its dependencies are satisfied. Keep provider and pla
 ### PS-5 — Mediate Claude Code requests under an approved auth route
 
 **Part of:** Wayfinder #2, gate M3
-**Depends on:** M0 Claude approval; PS-3; a provider-authorized auth route
+**Depends on:** PS-3; a provider-authorized auth route. M0 approval is required before testing with an actual account or real data; fake-provider work may use synthetic data before then.
 
 **Acceptance criteria**
 
@@ -133,4 +134,4 @@ Open each ticket only when its dependencies are satisfied. Keep provider and pla
 - Keep #12 open: CLI fake-provider captures prove routing only; the raw prompt canary and uncovered secondary calls prevent an egress claim.
 - Keep #13 open: Podman proves a Linux mirror primitive only; Rune-managed launch and complete process confinement are missing.
 - Keep #14 open: Hacienda candidate fixes the observed DTO/OCR leaks locally, but is unpublished and M1 still lacks legacy content disposition and durable RAG evidence.
-- Do not generate the supplied 33-issue backlog wholesale. Open the six bounded tickets above as GitHub child issues only as their gates/dependencies allow, then link each to #2.
+- Do not generate the supplied 33-issue backlog wholesale. Open the six bounded tickets above as GitHub child issues after this exploration scope is reviewed, even if they start blocked; attach their dependencies and link each to #2. Do synthetic-only implementation work before M0 where its engineering dependencies allow it.
