@@ -1,4 +1,4 @@
-<!-- codemap:fingerprint:858594b5b9985f079c0aa2d843185e16f2ee04662083ed42bf6989c8a0d546db -->
+<!-- codemap:fingerprint:3acc8c3e5372817d56d2ba9c6c524f106a0295219a827537118255428ee31fa0 -->
 # Code map — integration
 
 > **Generated file.** Rebuilt from the working tree and the basemind index by
@@ -17,7 +17,7 @@
 ## Repository at a glance
 
 - **Files:** 1810 · **Lines:** 526410 · **Bytes:** 21778746
-- **Working tree:** 0 non-clean path(s)
+- **Working tree:** 1 non-clean path(s)
 - **HTTP routes:** 0 across 0 files ()
 
 ### Languages
@@ -113,6 +113,7 @@
 
 ### Recent commits (top 10)
 
+- `b9c4d551f5e0` docs: refresh code map
 - `c14432c8a951` docs: record Codex resumed-session continuity probe
 - `8b9c63d478c2` docs: record alias reveal and scope limits
 - `6a7083382e93` docs: refresh code map
@@ -122,4 +123,3 @@
 - `8d73445da09a` docs: refresh code map
 - `93b86adf4629` docs: update Codex egress gate evidence
 - `26e96a7a051f` docs: refresh code map
-- `42c29ed1d86f` docs: record Codex synthetic OAuth forwarding proof
