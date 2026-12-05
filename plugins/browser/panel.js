@@ -21,15 +21,16 @@ const RECENT = 5;
 const TEXT = Object.freeze({ size: 13, weight: "regular", lineHeight: 16, tracking: -0.04, noWrap: true });
 
 function text(content, color, extra) {
-    const props = { ...TEXT, color };
-    if (extra != null) {
-        for (const [k, v] of Object.entries(extra)) {
-            if (v !== undefined && v !== null) {
-                props[k] = v;
-            }
+    if (extra == null) {
+        return ui.text(content, TEXT, { color });
+    }
+    const props = { color };
+    for (const [k, v] of Object.entries(extra)) {
+        if (v !== undefined && v !== null) {
+            props[k] = v;
         }
     }
-    return ui.text(content, props);
+    return ui.text(content, TEXT, props);
 }
 
 // Desktop's `IconButton variant="ghost-muted" size="large"`: 28 square, 16 pt icon.
@@ -166,8 +167,14 @@ function display(url, availWidth) {
     if (scheme !== "") {
         items.push(text(scheme, "text-faint"));
     }
-    items.push(text(host, "text-chrome", { shrink: true, minW: 0, truncate: rest === "" }));
-    if (rest !== "") {
+    // Keep `host` non-shrinking while `rest` is shown so Taffy truncates the path first instead of
+    // shrinking `host`'s box under unclipped glyphs (`truncate: false`). Fall back to truncating
+    // `host` directly when the bar is narrower than `scheme + host`.
+    const hostOverflows = rest !== "" && availWidth > 0 && scheme.length * 7.0 + host.length * 7.2 >= availWidth;
+    if (rest === "" || hostOverflows) {
+        items.push(text(host, "text-chrome", { truncate: true, shrink: true, minW: 0 }));
+    } else {
+        items.push(text(host, "text-chrome", { noWrap: true }));
         items.push(text(rest, "text-faint", { truncate: true, shrink: true, minW: 0 }));
     }
     return ui.row({ key: "browser-address-url", dir: "ltr", grow: 1, shrink: true, minW: 0, align: "center" }, items);

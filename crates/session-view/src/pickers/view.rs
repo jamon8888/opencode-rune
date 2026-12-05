@@ -55,8 +55,8 @@ fn format_trigger_money(value: f64) -> String {
 /// only when it covers fewer than 3 full-context requests (`danger` when fewer than 1); reached
 /// budgets show no badge.
 pub fn model_trigger_badge<S: PickerHost>(s: &S, model_key: &str) -> Option<(String, bool)> {
-    let pk = s.pickers();
-    let model = pk.models.iter().find(|m| m.key == model_key)?;
+    let cat = &*s.pickers().catalog;
+    let model = cat.models.iter().find(|m| m.key == model_key)?;
     if model.free {
         return Some((opencode_i18n::t!("model.tag.free").into(), false));
     }
@@ -64,8 +64,8 @@ pub fn model_trigger_badge<S: PickerHost>(s: &S, model_key: &str) -> Option<(Str
     if left <= 0.0 {
         return None;
     }
-    let context = pk.limits.get(model_key).copied().unwrap_or(0) as f64;
-    let input_cost = pk.input_costs.get(model_key).copied().unwrap_or(0.0);
+    let context = cat.limits.get(model_key).copied().unwrap_or(0) as f64;
+    let input_cost = cat.input_costs.get(model_key).copied().unwrap_or(0.0);
     let request = (context / 1_000_000.0) * input_cost;
     if left < request {
         Some((opencode_i18n::t!("usage.budget.left", amount = format_trigger_money(left)), true))
@@ -282,7 +282,8 @@ pub fn picker<S: PickerHost>(s: &S, p: &Pal) -> El {
         let is_active = active.as_deref() == Some(key.as_str());
         let mut o = Opt::new(format!("option-{key}"), item.label.clone()).active(is_active).checked(!is_add && item.key == selected);
         if is_add {
-            o = o.role("menuitem").lead(icon(&ic::PLUS, 16.0).color(p.icon_muted)).trailing(pop::hint(p, &crate::keymap::Bind::OpenProject.label()));
+            let tone = if is_active { crate::keycap::Tone::Selected } else { crate::keycap::Tone::Row };
+            o = o.role("menuitem").lead(icon(&ic::PLUS, 16.0).color(p.icon_muted)).trailing(crate::keycap::chord(p, crate::keymap::Bind::OpenProject.keycaps(), crate::keycap::Size::Md, tone).key("hint"));
         } else {
             o = o.slides();
             if kind == Kind::Project && let Some(lead) = s.picker_project_lead(p, &item.key, &item.label) {

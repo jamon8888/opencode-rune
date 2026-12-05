@@ -138,6 +138,8 @@ pub fn build() -> Kernel<App> {
     b.with_feature(&crate::new_worktree::WorkspaceToolsFeature);
     b.with_feature(&crate::tabs::groups::TabGroupsFeature);
     b.with_feature(&crate::tabs::sections::SidebarSectionsFeature);
+    b.with_feature(&crate::tabs::snooze::SnoozeFeature);
+    b.with_feature(&crate::tabs::strip_motion::StripMotionFeature);
     b.with_feature(&crate::shell::navigation::NewNavigationFeature);
     b.with_feature(&crate::plugin_host::PluginHostFeature);
     b.register_overlay(
@@ -263,6 +265,10 @@ pub fn build() -> Kernel<App> {
         .register_slot(&crate::app::OUTPUT_ERRORS)
         .register_slot(&crate::app::CODE_WRAP)
         .register_slot(&crate::app::MATH)
+        .register_slot(&crate::app::FRAMED)
+        .register_slot(&crate::app::FIXTURE_SENDS)
+        .register_slot(&crate::app::AGENT_HOVER)
+        .register_slot(&crate::open_story::OPEN_DEMO)
         .register_slot(&crate::session_catalog::CATALOG)
         .register_slot(&crate::session::meta::flags::FLAGS)
         .register_slot(&crate::shell::view::sidebar::recent::HOVERED_HEADER)
@@ -278,7 +284,10 @@ pub fn build() -> Kernel<App> {
         .register_slot(&crate::servers::health::HEALTH_WAKE)
         .register_slot(&crate::plugin_host::native::embeds::EMBEDS)
         .register_slot(&crate::plugin_host::aux_windows::AUX_MANAGER)
-        .register_slot(&crate::plugin_host::aux_windows::AUX_HOST);
+        .register_slot(&crate::plugin_host::aux_windows::AUX_HOST)
+        .register_slot(&crate::popup::FALLBACK_SEQ)
+        .register_slot(&crate::tick::NOW_MINUTE)
+        .register_slot(&crate::tick::NOW_SECOND);
     #[cfg(feature = "stories")]
     b.register_slot(&crate::stories::prototypes::status_activity::LAB);
     let kernel = b.build();
@@ -299,6 +308,15 @@ fn register_core_systems(b: &mut KernelBuilder<App>) {
     b.register_slot(&crate::tabs::navigation_switch::NAV_SWITCH);
     b.register_slot(&crate::view::sidebar::recent_view::RECENT_VIEW);
     b.register_slot(&crate::view::home::tip::PROVIDER_TIP);
+    b.register_slot(&crate::shell::perf::PERF);
+    b.add_visibility("perf.visibility", |s, shown, _tx| {
+        if !shown {
+            crate::shell::perf::on_visibility_hidden(s);
+        }
+    });
+    b.add_close("perf.closing", |s| {
+        crate::shell::perf::on_close(s);
+    });
     b.add_visibility("status_toast.visibility", |s, shown, tx| {
         crate::status_toast::visibility(s, shown, tx);
     });
@@ -318,8 +336,7 @@ fn register_core_systems(b: &mut KernelBuilder<App>) {
         false
     });
     b.schedule(stage::INGEST_HYDRATE, "popup.poll", |s, _, tx| {
-        crate::popup::poll(s, tx);
-        false
+        crate::popup::poll(s, tx)
     });
 
     // The servers the window isn't checked out on: their launches, replies and streams.
@@ -407,7 +424,7 @@ fn register_core_systems(b: &mut KernelBuilder<App>) {
     })
     .after("panels.sync_composer");
 
-    b.schedule(stage::INGEST_SESSION_PRE, "turn_errors.poll", |s, _, tx| {
+    b.schedule(stage::DERIVE_TIMELINE, "turn_errors.poll", |s, _, tx| {
         crate::turn_errors::poll(s, tx)
     });
     b.schedule(stage::INGEST_SESSION_PRE, "flags.poll", |s, _, tx| {
@@ -486,6 +503,7 @@ fn register_core_systems(b: &mut KernelBuilder<App>) {
         changed
     });
     b.schedule(stage::DERIVE_TIMELINE, "timeline.dock_morph", |s, _, tx| {
+        session_view::dock::permission::sync(s);
         let asked = s.take_asked_dock_face();
         if s.dock_face() != asked {
             s.morph(tx);
@@ -612,8 +630,8 @@ fn register_core_systems(b: &mut KernelBuilder<App>) {
         // A window with its own id saves its frame itself (`windows`), as AppKit's one autosave
         // name can't tell windows apart.
         #[cfg(not(target_arch = "wasm32"))]
-        if !*s.appearance_state.framed && s.window.id.is_empty() {
-            *s.appearance_state.framed = rune_mac::remember_frame("OpenCodeRuneMain");
+        if !*s.kernel.slots.untracked(&crate::app::FRAMED) && s.window.id.is_empty() {
+            *s.kernel.slots.get_mut(&crate::app::FRAMED) = rune_mac::remember_frame("OpenCodeRuneMain");
         }
         false
     })

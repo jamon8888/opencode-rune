@@ -146,8 +146,10 @@ string_enum! {
 string_enum! {
     /// A fixed place in the app's shell that a slot fills.
     pub enum SlotName {
-        /// A full-width strip under the window content, above toasts.
+        /// A full-width strip under the window content, above toasts. Receives `{ server?, directory?, sessionId?, width?, height? }`.
         WindowBottom = "window.bottom",
+        /// A full-height column at the logical trailing edge of the window content (left edge in RTL), clear of native titlebar/caption chrome and above window.bottom. Receives `{ server?, directory?, sessionId?, width?, height? }`.
+        WindowRight = "window.right",
         /// The end of the session header, before the usage numbers.
         SessionHeader = "session.header",
         /// Rows in the session's project and location menu.
@@ -1084,5 +1086,17 @@ string_enum! {
         Text = "text",
         /// Return the raw body as a `Uint8Array` in `bytes` (up to 64 MiB).
         Bytes = "bytes",
+    }
+}
+
+string_enum! {
+    /// The resolved physical pane. `dock` is an opening preference, never a resolved pane.
+    pub enum ResolvedPanelPane {
+        /// The upper/primary right-hand side pane.
+        Side = "side",
+        /// The lower right-hand split pane.
+        Split = "split",
+        /// The bottom dock pane across the session.
+        Bottom = "bottom",
     }
 }

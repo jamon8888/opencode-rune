@@ -94,6 +94,7 @@ pub(crate) fn rest_all(s: &mut App, _: &mut rune::Tx) -> bool {
         *s.kernel.slots.get_or_default(&SWEEP) = next;
     }
     sweep_all(s, true);
+    crate::shell::perf::on_rest(s);
     false
 }
 
@@ -140,7 +141,7 @@ pub(crate) fn on_tab_closed(s: &mut App, server: &ServerKey, id: &str, was_shown
         for sid in std::iter::once(id.clone()).chain(subagents) {
             if !other_unreported {
                 s.pages.forget(&sid);
-                s.transcripts.remove(&sid);
+                s.transcript_edits.remove(&mut s.transcripts, &sid);
                 s.context_windows.forget(active_server.as_str(), &sid);
             }
             dropped_ids.push(sid);
@@ -165,6 +166,7 @@ pub(crate) fn on_tab_closed(s: &mut App, server: &ServerKey, id: &str, was_shown
             files::watch::forget_session(s, sid);
         }
         s.turn_diffs.forget(sid);
+        crate::panels::width::forget_session_compact(s, sid);
     }
     if !other_unreported && !dropped_ids.is_empty() {
         retain_global_user_messages(s);
@@ -245,12 +247,23 @@ fn sweep_all(s: &mut App, full_rest: bool) {
         s.kernel.slots.get(&crate::app::MATH).rest();
     }
 
-    if full_rest && has_rest_hooks {
-        scheduler.run_rest(s, &|id| all_kept_ids.contains(id));
-    }
+    let plugin_pruned = if full_rest {
+        if has_rest_hooks {
+            scheduler.run_rest(s, &|id| all_kept_ids.contains(id));
+        }
+        false
+    } else {
+        crate::plugin_host::PluginHostFeature::prune_caches(s, &|id| all_kept_ids.contains(id), false)
+    };
 
     #[cfg(not(target_arch = "wasm32"))]
-    crate::purge_free_pages();
+    if full_rest {
+        crate::purge_free_pages();
+    } else if removed_any || !review_gone.is_empty() || !files_gone.is_empty() || plugin_pruned {
+        crate::purge_free_pages_soft();
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = plugin_pruned;
 }
 
 fn sweep_current_server(s: &mut App, other_unreported: bool, full_rest: bool, is_initial: bool) -> (HashSet<String>, HashSet<String>, bool) {
@@ -303,9 +316,8 @@ fn sweep_current_server(s: &mut App, other_unreported: bool, full_rest: bool, is
         s.context_windows.retain(active_server.as_str(), &keep_id);
     }
     if removed {
-        let transcripts = &mut *s.transcripts;
         for id in &gone {
-            transcripts.remove(id);
+            s.transcript_edits.remove(&mut s.transcripts, id);
         }
     }
     let keep_dirs: HashSet<String> = s

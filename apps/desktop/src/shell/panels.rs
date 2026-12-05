@@ -132,7 +132,7 @@ impl PanelsHost for App {
     }
 
     fn plugin_tooltip_version(&self) -> u64 {
-        crate::plugin_host::ui::tooltip::slot_version_any(self, &["panel:", "slot:session.panel."])
+        crate::plugin_host::ui::tooltip::slot_version_any(self, &["panel:", "slot:session.panel.", "file:", "label:"])
     }
 
     fn panel_tabs_stamp(&self) -> u64 {
@@ -162,7 +162,7 @@ impl PanelsHost for App {
                 None => 0u8.hash(&mut h),
             }
         }
-        let pickers = Tracked::untracked(&self.composer_ext.pickers);
+        let pickers = self.composer_ext.pickers.catalog_untracked();
         (
             crate::plugin_host::surfaces_version(self),
             opencode_i18n::I18N.locale(),
@@ -311,7 +311,10 @@ impl PanelsHost for App {
         }
     }
 
-    fn on_side_tab_closing(&mut self, session_id: &str, key: &str) {
+    fn on_side_tab_closing(&mut self, session_id: &str, key: &str, pane: crate::panels::SessionPane) {
+        if let Some(tid) = key.strip_prefix("browser:").and_then(|s| s.parse::<u64>().ok()) {
+            self.note_closing_browser_tab_viewport(pane, tid);
+        }
         if let Some(path) = key.strip_prefix("file:").and_then(crate::files::data::file_tab_path) {
             let files = self.kernel.slots.get_mut(&crate::files::FILES);
             files.reads.clear(session_id, &path);
@@ -321,6 +324,10 @@ impl PanelsHost for App {
             }
             crate::files::watch::unwatch(self, session_id, &path);
         }
+    }
+
+    fn on_side_visibility_changed(&mut self) {
+        self.sync_visible_browser_tabs();
     }
 
     fn browser_tab_external_url(&self, id: u64) -> Option<String> {
@@ -647,7 +654,7 @@ fn plugin_watched_stamp(app: &App) -> u64 {
         stamp(slots.cell_id(&crate::plugin_host::services::app_meta::WINDOW_VISIBILITY), slots.version(&crate::plugin_host::services::app_meta::WINDOW_VISIBILITY)),
     ]
         .hash(&mut h);
-    let pickers = Tracked::untracked(&app.composer_ext.pickers);
+    let pickers = app.composer_ext.pickers.catalog_untracked();
     (pickers.models.len(), pickers.limits.len(), pickers.paid.len()).hash(&mut h);
     match Tracked::untracked(&app.source) {
         crate::Source::Live { server, .. } => (true, server.base.as_str()).hash(&mut h),

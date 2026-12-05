@@ -67,8 +67,8 @@ impl QueueHost for App {
     fn queue_flights(&self, session: &str) -> bool {
         session_view::TimelineHost::smooth_timeline(self) && self.timeline_fx.ends.at_end(session)
     }
-    fn pending_launch_gate(&self) -> Option<rune::Live<f32>> {
-        Some(session_view::TimelineHost::working_state(self).fades.pending_gate.clone())
+    fn pending_launch_gate(&self, prompt: &str) -> Option<rune::Live<f32>> {
+        Some(session_view::TimelineHost::working_state(self).fades.launch(prompt))
     }
 
     fn can_write(&self) -> bool {
@@ -168,6 +168,7 @@ impl QueueHost for App {
             agents: wire.agents,
             skills: wire.skills,
             files: wire.files,
+            attachment_mentions: wire.attachment_mentions,
         }
     }
 

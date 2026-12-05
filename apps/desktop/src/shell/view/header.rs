@@ -58,7 +58,8 @@ pub(super) fn header(s: &App, p: &Pal, info: Option<&SessionInfo>, t: Option<&Tr
             let generating = s.kernel.slots.get(&crate::session_menu::MENUS).generating(crate::servers::runtime::active(s), &i.id);
             (i.id.clone(), i.parent.clone(), i.title.clone(), dir.to_owned(), i.project.clone(), trail, crate::plugin_host::services::session_version(s, &i.id), generating)
         }),
-        crate::plugin_host::surfaces_version(s),
+        crate::panels::view::toggle_in_strip(s),
+        crate::plugin_host::header_surfaces_version(s),
         crate::plugin_host::ui::tooltip::slot_version_any(s, &["slot:session.header:"]),
     );
     rune::region_with("session-header", inputs, || header_in(s, p, info, t, ""))
@@ -70,7 +71,7 @@ pub(super) fn header(s: &App, p: &Pal, info: Option<&SessionInfo>, t: Option<&Tr
 /// Session details). In a narrow window the location's worktree name hides, then its project
 /// name, then the actions drop their details; only then does the title truncate.
 pub(crate) fn header_in(s: &App, p: &Pal, info: Option<&SessionInfo>, _t: Option<&Transcript>, scope: &str) -> El {
-    let reserve_side = !s.side_open() && s.fixture_run.stage.is_none();
+    let reserve_side = !crate::panels::view::toggle_in_strip(s) && s.fixture_run.stage.is_none();
     let dir = info.map(|i| s.queue.starts.directory(&i.id).unwrap_or(&i.directory));
     let project = info.and_then(|i| s.project_for_session_in(i, dir.unwrap_or(&i.directory)));
     let proj = dir.map(|d| super::project_or_dir(project, d)).unwrap_or_default();
@@ -255,7 +256,7 @@ fn header_title(s: &App, p: &Pal, info: &SessionInfo) -> Vec<El> {
                 })
                 // While the server generates a new title the present one shimmers (`message-timeline.tsx:702-704`).
                 .child(if s.kernel.slots.get(&crate::session_menu::MENUS).generating(crate::servers::runtime::active(s), &info.id) {
-                    session_view::working::shimmer(s, p, &title_of(info), CRUMB, 0.0).key("title-generating")
+                    session_view::working::shimmer(s, p, &title_of(info), CRUMB).key("title-generating")
                 } else {
                     crate::title_change::title(&s.diag.knobs, &format!("title-{}", info.id), title_of(info), CRUMB, p.text)
                 });

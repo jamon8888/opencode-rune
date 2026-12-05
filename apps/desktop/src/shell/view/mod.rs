@@ -94,6 +94,7 @@ pub fn app(s: &App, cx: &mut Cx<App>) -> El {
     let safe = cx.safe_area().map(|inset| inset / *s.zoom);
     session_view::style::set_safe_area(safe);
     set_chrome(cx.chrome_insets(), *s.zoom, cx.env().scale, layout, narrow, s.settings.mobile_titlebar == crate::settings::TitlebarPosition::Bottom, safe[0] > 0.0);
+    opencode_ui::keycap::set_scale(cx.env().scale);
     session_view::style::set_narrow(narrow);
     session_view::style::set_pointer(cx.hover_none(), cx.touch_controls());
     // Timeline width sets the session column for everything this frame builds.
@@ -126,8 +127,15 @@ pub fn app(s: &App, cx: &mut Cx<App>) -> El {
     // as its Kobalte: 4px 6px padding and `--line-height-compact` (16px) line-height.
     let tip = rune_kit::TooltipStyle::from_kit(crate::palette::kit(p), rune_kit::TooltipAppearance::Compact);
     let tip_font = opencode_ui::tooltip::compact_text_style(tip.text_style());
+    let tip_key_font = rune::TextStyle { family: tip_font.family, ..opencode_ui::keycap::LABEL_SM };
     let (tip_px, tip_py) = opencode_ui::tooltip::COMPACT_PADDING;
-    cx.help_look(tip.padding(tip_px, tip_py).font(tip_font).help_look());
+    cx.help_look(
+        tip.padding(tip_px, tip_py)
+            .font(tip_font)
+            .help_look()
+            .keycaps(opencode_ui::keycap::fill(p, opencode_ui::keycap::Tone::Row), p.muted, tip_key_font, true)
+            .keycap_shape(15.0, 4.0, 3.5, 2.5, 6.0),
+    );
     // A quote's source stays lit in the timeline while its comment is written.
     cx.mark_texts(crate::quote::marks(s));
     crate::icons::prepare(s, cx);
@@ -135,6 +143,7 @@ pub fn app(s: &App, cx: &mut Cx<App>) -> El {
     crate::files::link_tip::prepare(s);
     let mut inner = match *s.fixture_run.stage {
         Some(st) => {
+            crate::shell::perf::note_slot_display(s, crate::shell::perf::SlotDisplay::Hidden, None);
             cx.reduced_motion(*s.appearance_state.reduced_motion);
             crate::stories::page(s, p, st)
         }
@@ -151,18 +160,21 @@ pub fn app(s: &App, cx: &mut Cx<App>) -> El {
     // document root does (`language.tsx:397`); the caption buttons Rune draws stay put.
     let root = root.dir(ui_direction());
     root.on_key_preview(|s: &mut App, ev, tx| {
-            s.sidebar_inbox.focus.note_key(ev);
+            s.inbox_focus.note_key(ev);
+            crate::shell::navigation::note_key_preview(s, ev, tx);
             tx.live_only();
             false
         })
         .on_any_press(|s: &mut App, _, _, tx| {
-            s.sidebar_inbox.focus.note_pointer();
+            s.inbox_focus.note_pointer();
+            *crate::shell::navigation::state(s).deferred_focus.borrow_mut() = crate::shell::navigation::DeferredFocus::Idle;
             tx.live_only();
         })
         .on_key_up(|s: &mut App, ev, tx| crate::dictation::key_up(s, ev, tx))
         .on_window_focus(|s: &mut App, focused, tx| {
             s.plugins.window_blurred.set(!focused);
             if !focused {
+                *crate::shell::navigation::state(s).deferred_focus.borrow_mut() = crate::shell::navigation::DeferredFocus::Idle;
                 #[cfg(not(target_arch = "wasm32"))]
                 s.workspace_panes.browser.host.close_extension_popup();
                 s.clear_app_link_reviews();
@@ -214,11 +226,21 @@ fn shell(s: &App, cx: &mut Cx<App>) -> El {
     // The side region's width comes from the row's while it's open or sliding shut (it keeps the
     // last as the far end of a close's travel); shut, nothing reads it, so a resize runs no view.
     // Opening reads it fresh, in the frame it opens.
-    let win_w = if s.side_mounted() {
-        cx.layout_size("zoom").map_or(0.0, |[w, _]| w)
+    let bottom_candidate = !s.settings_open() && s.bottom_has_candidate();
+    // Measure against `window-main` (fallback `zoom`) so side_region, bottom_dock, side_toggle,
+    // and resize_handle automatically subtract any open `window.right` slot width. Keep `narrow`
+    // in `app()` on `zoom` so opening `window.right` near the breakpoint never oscillates.
+    let measured_w = if s.side_mounted() || bottom_candidate {
+        cx.layout_size("window-main")
+            .or_else(|| cx.layout_size("zoom"))
+            .map_or(0.0, |[w, _]| w)
     } else {
         0.0
     };
+    if measured_w > 0.0 {
+        s.kernel.slots.get(&crate::panels::SIDE).laid_w.set(measured_w);
+    }
+    let win_w = if s.side_mounted() { measured_w } else { 0.0 };
     let need_panel_sz = (!s.settings_open() && matches!(*s.route, Route::Draft(_) | Route::Home | Route::Automations)) || s.composer_ext.attach.drop.present();
     let panel_sz = if need_panel_sz {
         cx.layout_size("panel").map_or((0.0, 0.0), |[w, h]| (w, h))
@@ -228,13 +250,37 @@ fn shell(s: &App, cx: &mut Cx<App>) -> El {
     let settings_sz = if s.settings_open() { cx.layout_size("panel").map_or((0.0, 0.0), |[w, h]| (w, h)) } else { (0.0, 0.0) };
     // The bottom pane's reserve and the pane itself read the side region's tabs, which ask every
     // panel's plugin: once per view.
-    let side_reg = (!s.settings_open() && s.bottom_has_candidate()).then(|| s.resolve_side_region()).flatten();
+    let side_reg = bottom_candidate.then(|| s.resolve_side_region()).flatten();
     let bottom_reserve = crate::panels::view::bottom_reserve_height(s, side_reg.as_deref());
     let dock = crate::panels::view::bottom_dock(s, side_reg.as_deref(), p, cx);
+    // Resolve global plugin edge slots (`window.bottom` and `window.right`) with session-independent
+    // surface keys (each region-wrapped in `window_slot`) and commit display demand once per frame.
+    let sid = match &*s.route {
+        Route::Session { id, .. } => Some(id.as_str()),
+        _ => None,
+    };
+    let rtl = ui_direction() == rune::Direction::Rtl;
+    let mac_rtl_lights =
+        cfg!(target_os = "macos") && rtl && chrome().sidebar_header() && chrome().lights_end > 0.0;
+    let win_bottom_caption = chrome().bottom && chrome().caption_w > 0.0 && !rtl;
+    let right_top = if mac_rtl_lights {
+        TITLEBAR_H
+    } else if win_bottom_caption {
+        chrome().row_h + 1.0
+    } else {
+        chrome().top()
+    };
+    let right_foot = chrome().foot();
+    let (bottom, right) = resolve_window_slots(s, p, cx, sid, right_top, right_foot, 0.0);
     // On a phone the shell's surfaces run under the side and bottom insets to the screen's edge
     // and keep their content clear of them, as the window's colour does under the status bar.
-    // With a sidebar, a side region or a bottom pane out, the shell stays inside them.
-    let bleed = cfg!(target_arch = "wasm32") && s.sidebar_shown_w() == 0.0 && win_w == 0.0 && dock.is_none();
+    // With a sidebar, a side region, a bottom pane, or a window edge slot out, the shell stays inside them.
+    let bleed = cfg!(target_arch = "wasm32")
+        && s.sidebar_shown_w() == 0.0
+        && win_w == 0.0
+        && dock.is_none()
+        && bottom.elements.is_empty()
+        && right.elements.is_empty();
     let [_, inset_r, inset_b, inset_l] = if bleed { session_view::style::safe_area() } else { [0.0; 4] };
     // A layout switch moves the panel, the sidebar and every tab on GLIDE, with the panel on top:
     // the tabs slide under its edges between the titlebar and the sidebar rather than over the
@@ -243,15 +289,18 @@ fn shell(s: &App, cx: &mut Cx<App>) -> El {
     // The titlebar rebuilds only when what it shows changed: the `Tracked` state it reads (the
     // tabs, the route, the sessions behind them, menus, the drag), and what isn't tracked, as
     // inputs: the palette, the chrome, the locale, the zoom and whether a tab can be torn out.
+    let insets = cx.chrome_insets();
+    let chrome_now = chrome();
     let bar_inputs = (
         (p.theme, p.generation, p.dark),
-        format!("{:?} {:?}", chrome(), cx.chrome_insets()),
+        chrome_now,
+        [insets.leading.to_bits(), insets.trailing.to_bits(), insets.height.to_bits(), insets.top.to_bits()],
         opencode_i18n::locale().id(),
         s.zoom.to_bits(),
         *s.sidebar_open,
         s.can_tear(),
         crate::tab_hints::shown(s),
-        crate::plugin_host::surfaces_version(s),
+        crate::plugin_host::titlebar_surfaces_version(s, chrome_now.layout == crate::layout_state::TabLayout::Horizontal),
         crate::plugin_host::ui::tooltip::slot_version_any(s, &["titlebar:"]),
     );
     let band = (chrome().row_h > 0.0)
@@ -289,7 +338,12 @@ fn shell(s: &App, cx: &mut Cx<App>) -> El {
         .accepts_files(|path| !session_view::images::drag::is_own(path))
         .on_drop_hover(crate::dropzone::hover)
         .child(if s.settings_open() { crate::settings::page(s, p, settings_sz) } else { match &*s.route {
-            Route::Home => home(s, p, [panel_sz.0, panel_sz.1], cx.layout_size("zoom").unwrap_or([0.0, 0.0])),
+            Route::Home => home(
+                s,
+                p,
+                [panel_sz.0, panel_sz.1],
+                cx.layout_size("window-main").or_else(|| cx.layout_size("zoom")).unwrap_or([0.0, 0.0]),
+            ),
             Route::Automations => crate::automations::view::page(s, p, [panel_sz.0, panel_sz.1]),
             Route::Session { id, .. } => session_page(s, p, id),
             Route::Draft(_) => draft_page(s, p, panel_sz.0),
@@ -300,36 +354,20 @@ fn shell(s: &App, cx: &mut Cx<App>) -> El {
     } else {
         surface(page)
     };
+    // Ground comes from `window-column`, leaving `root` transparent at `0..chrome().row_h` so the
+    // full-width `titlebar-band` and `drag-inset` pinned on `window-body` stay visible above both
+    // `window-main` and `plugin-window-right` (keeping native caption buttons on the true top-right
+    // edge without reserving dead space mid-window).
     let mut root = row()
         .key("window")
         .role("window")
-        .fill(p.bg_deep)
         .w_full()
-        .h_full();
-    // Desktop keeps its route history in memory (`titlebar.tsx:206-213`, UP-116 #65129), so mouse
-    // Back/Forward side buttons step it on release; wasm32 lets the host browser traverse its own.
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        root = root
-            .pointer_buttons([rune::PointerButton::Back, rune::PointerButton::Forward])
-            .on_background_press_tx(|s: &mut App, tx: &mut Tx| match tx.button() {
-                rune::PointerButton::Back => { s.navigate(false, tx); }
-                rune::PointerButton::Forward => { s.navigate(true, tx); }
-                _ => {}
-            });
-    }
-    root = root
+        .h_full()
         // The hover peek's zones only listen for the pointer, which reaches them under anything:
         // under the sidebar and the page, a right-click lands on the row under the pointer
         // rather than on them, and its menu opens.
         .children(sidebar::peek(s))
         .child(sidebar_region(s, p))
-        .children(band_below)
-        // The empty inset above the panels moves the window, as the titlebar does; on Windows
-        // it's the titlebar row itself.
-        .child(el().key("drag-inset").pin(Some(0.0), Some(0.0), Some(chrome().caption_w), None).h(chrome().top()).window_drag().unmirrored())
-        // The titlebar row before the page, as in Desktop's DOM, so Tab reaches it first.
-        .children(band)
         // Toggle review comes next, before the page (`screen.tsx`: its `z-30` row ahead of the
         // chat panel), and paints over the page and the panels after it.
         // It is drawn at the window's level over the session header's slot, and Desktop's is inside the
@@ -370,26 +408,54 @@ fn shell(s: &App, cx: &mut Cx<App>) -> El {
     if side_tabs && chrome().sidebar_header() {
         root = root.child(sidebar_toggle(s, p, *s.sidebar_open, w));
     }
-    // Plugins' `window.bottom` slot (the debug bar) runs across the window's foot, under the
-    // panels, taking its own room (`shell.tsx`'s last `PluginSlot`).
-    let sid = match &*s.route {
-        Route::Session { id, .. } => id.as_str(),
-        _ => "",
-    };
-    let bottom = crate::plugin_host::slot(s, p, "window.bottom", sid);
     // Its own ground runs under the insets; its controls stay clear of them.
     let touch_bar = composer::touch::bar(s, p).map(|bar| bar.pl(8.0 + inset_l).pr(8.0 + inset_r).min_h(57.0 + inset_b).h(57.0 + inset_b).pb(inset_b));
     let foot_clear = if touch_bar.is_none() { inset_b } else { 0.0 };
-    // One shape whether the foot holds anything or not: a plugin filling its slot at idle (after
-    // the first frames) mustn't move the window's tree under a new path, which mounts every
-    // element afresh and puts each scroll view back on its start or end.
+    // Full-width row hosting `window-main` + optional `window.right` below the pinned titlebar band.
+    // `window-main` MUST omit `.w_full()`: in Taffy an explicit `width: 100%` inside a flex row
+    // pushes `plugin-window-right` off-screen.
+    let mut body = row()
+        .key("window-body")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0);
+    // Desktop keeps its route history in memory (`titlebar.tsx:206-213`, UP-116 #65129), so mouse
+    // Back/Forward side buttons step it on release; wasm32 lets the host browser traverse its own.
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        body = body
+            .pointer_buttons([rune::PointerButton::Back, rune::PointerButton::Forward])
+            .on_background_press_tx(|s: &mut App, tx: &mut Tx| match tx.button() {
+                rune::PointerButton::Back => { s.navigate(false, tx); }
+                rune::PointerButton::Forward => { s.navigate(true, tx); }
+                _ => {}
+            });
+    }
+    body = body
+        .children(band_below)
+        // The empty inset above the panels moves the window, as the titlebar does; on Windows
+        // it's the titlebar row itself.
+        .child(el().key("drag-inset").pin(Some(0.0), Some(0.0), Some(chrome().caption_w), None).h(chrome().top()).window_drag().unmirrored())
+        // The titlebar row before the page, as in Desktop's DOM, so Tab reaches it first.
+        .children(band)
+        .child(el().key("window-main").grow(1.0).shrink().min_w(0.0).h_full().child(root))
+        .children((!right.elements.is_empty()).then(|| {
+            row()
+                .key("plugin-window-right")
+                .h_full()
+                .pt(right_top)
+                .pb(right_foot)
+                .children(right.elements)
+        }));
+    // One unconditional shape whether `window.right` / `window.bottom` hold anything or not: a
+    // plugin filling its slot mustn't move `window-main` under a new path and reset scroll views.
     let window = col()
         .key("window-column")
         .w_full()
         .h_full()
         .fill(p.bg_deep)
-        .child(el().key("window-main").w_full().grow(1.0).min_h(0.0).child(root))
-        .children((!bottom.is_empty()).then(|| col().key("plugin-window-bottom").w_full().children(bottom)))
+        .child(body)
+        .children((!bottom.elements.is_empty()).then(|| col().key("plugin-window-bottom").w_full().children(bottom.elements)))
         .children(touch_bar)
         .pb(foot_clear);
     // The web app's `#root` is `p-px` (`packages/app/index.html`; Desktop's renderer isn't): the
@@ -402,6 +468,45 @@ fn shell(s: &App, cx: &mut Cx<App>) -> El {
     // Inside the safe area, or out under its side and bottom insets to 1 pt from the screen's edge.
     let web_shell = if inset_l + inset_r + inset_b > 0.0 { web_shell.pin(Some(1.0 - inset_l), Some(1.0), Some(1.0 - inset_r), Some(1.0 - inset_b)) } else { web_shell.w_full().h_full() };
     el().key("web-root").w_full().h_full().padding(1.0).fill(p.bg_deep).child(web_shell)
+}
+
+/// Resolves both global edge slots (`window.bottom` and `window.right`), reading layout sizes
+/// strictly when at least one running plugin contributes to that slot (zero resize cost while
+/// closed/dormant), and commits this window's single [`SlotDisplay`] demand for `shell::perf`.
+pub(super) fn resolve_window_slots(
+    s: &App,
+    p: &Pal,
+    cx: &mut Cx<App>,
+    sid: Option<&str>,
+    right_top: f32,
+    right_foot: f32,
+    titlebar_h: f32,
+) -> (crate::plugin_host::WindowSlotRender, crate::plugin_host::WindowSlotRender) {
+    use opencode_plugin_spec::SlotName;
+    let want_bottom = crate::plugin_host::has_running_slot(s, SlotName::WindowBottom);
+    let want_right = crate::plugin_host::has_running_slot(s, SlotName::WindowRight);
+    let zoom_sz = (want_bottom || want_right).then(|| cx.layout_size("zoom")).flatten();
+    let bottom_dims = want_bottom
+        .then_some(zoom_sz)
+        .flatten()
+        .map(|[w, h]| [w.round(), (h - titlebar_h - right_top - right_foot).max(0.0).round()]);
+    let right_dims = if want_right {
+        let body_sz = cx
+            .layout_size("window-body")
+            .or_else(|| zoom_sz.map(|[w, h]| [w, (h - titlebar_h).max(0.0)]));
+        body_sz.map(|[w, h]| [w.round(), (h - right_top - right_foot).max(0.0).round()])
+    } else {
+        None
+    };
+    let bottom = crate::plugin_host::window_slot(s, p, SlotName::WindowBottom, sid, bottom_dims);
+    let right = crate::plugin_host::window_slot(s, p, SlotName::WindowRight, sid, right_dims);
+    let display = match (bottom.perf_rendered, right.perf_rendered) {
+        (true, _) => crate::shell::perf::SlotDisplay::Bottom,
+        (false, true) => crate::shell::perf::SlotDisplay::Right,
+        (false, false) => crate::shell::perf::SlotDisplay::Hidden,
+    };
+    crate::shell::perf::note_slot_display(s, display, zoom_sz);
+    (bottom, right)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -434,15 +539,8 @@ pub(crate) fn project_or_dir(project: Option<&model::Project>, dir: &str) -> Str
 
 /// The sidebar as a region: a keystroke elsewhere builds none of it. Everything it shows is
 /// `Tracked` state it reads, but the palette, the chrome, the language (its direction) and the
-/// plugins' sidebar items, which are its inputs.
+/// plugins' sidebar items and measured scrollbar gutters, which are shared with its inner regions.
 fn sidebar_region(s: &App, p: &Pal) -> El {
-    let inputs = (
-        (p.theme, p.generation, p.dark),
-        format!("{:?}", chrome()),
-        opencode_i18n::locale().id(),
-        crate::plugin_host::surfaces_version(s),
-        crate::plugin_host::ui::tooltip::slot_version_any(s, &["slot:sidebar.header:", "slot:sidebar.section:", "titlebar:"]),
-        crate::keymap::overrides::version(),
-    );
+    let inputs = sidebar::region_inputs(s, p);
     rune::region_with("sidebar", inputs, || sidebar(s, p))
 }

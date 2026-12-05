@@ -11,16 +11,32 @@ use crate::{App, Route, attachments, fork, permission, reconnect, status_toast, 
 /// Takes what came in since the last poll. A delivered prompt has no entrance: no snapshot of
 /// the old transcript or queues is needed to render the new state.
 pub(crate) fn poll(s: &mut App, tx: &mut Tx) -> bool {
+    const MAX_REPLIES: usize = 32;
+    const REPLY_SLICE: std::time::Duration = std::time::Duration::from_millis(4);
     let mut changed = false;
-    let replies: Vec<Incoming> = s.inbox.as_ref().map(|inbox| inbox.try_iter().collect()).unwrap_or_default();
-    if !replies.is_empty() {
-        // A reply only this window heard changes the data its server's windows share.
-        windows::peer::touch(s);
-    }
-    for m in replies {
+    let bounded = !crate::headless() || crate::harness_writes();
+    let started = rune::time::Instant::now();
+    let mut replied = 0usize;
+    let mut touched = false;
+    let mut has_more = false;
+    loop {
+        if bounded && (replied >= MAX_REPLIES || (replied >= 1 && started.elapsed() >= REPLY_SLICE)) {
+            has_more = true;
+            break;
+        }
+        let Some(m) = s.inbox.as_ref().and_then(|inbox| inbox.try_recv().ok()) else { break };
+        if !touched {
+            // A reply only this window heard changes the data its server's windows share.
+            windows::peer::touch(s);
+            touched = true;
+        }
         changed |= reply(s, m, tx);
+        replied += 1;
     }
-    let heard = windows::peer::heard(s);
+    let (heard, more_heard) = windows::peer::heard(s);
+    if has_more || more_heard {
+        tx.wake_after(std::time::Duration::ZERO);
+    }
     for h in heard {
         let is_status = matches!(
             &*h,
@@ -61,6 +77,11 @@ pub(crate) fn poll(s: &mut App, tx: &mut Tx) -> bool {
                     crate::session_menu::unread::set(s, &server, id, false);
                     crate::session_menu::preferences::forget(s, &server, id);
                     crate::pickers::saved::forget(s, id);
+                    let ids: Vec<String> = std::iter::once(id.to_owned()).chain(e.done.deleted.iter().cloned()).collect();
+                    for del in &ids {
+                        crate::panels::width::forget_session_compact(s, del);
+                    }
+                    crate::tabs::snooze::forget(s, &server, &ids);
                     moved = s.on_server_inbox_removed(&server, id, &e.done.deleted, false, tx);
                 } else if e.ty == "session.archived" && let Some(id) = e.data["sessionID"].as_str() {
                     let server = crate::servers::runtime::active(s).clone();
@@ -68,6 +89,12 @@ pub(crate) fn poll(s: &mut App, tx: &mut Tx) -> bool {
                 }
                 if let Some(open_id) = open_deleted && !moved && s.route == Route::here(open_id.clone()) {
                     crate::session_state::missing(s, &open_id, tx);
+                }
+                // A session deleted or archived elsewhere leaves the sidebar on its springs, as an
+                // archive here does (`tabs::strip_motion`), unless its page was showing: that
+                // page changes, and lands at once.
+                if matches!(e.ty.as_str(), "session.deleted" | "session.archived") && !gone && !moved {
+                    tx.animated();
                 }
                 reacted | gone | moved
             }
@@ -83,7 +110,7 @@ pub(crate) fn poll(s: &mut App, tx: &mut Tx) -> bool {
 fn message(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
     match m {
         Incoming::Reconnected => {
-            tx.instant();
+            tx.animated();
             crate::connect::picker_reads::refresh(s);
             s.windows_forgotten();
             crate::session_state::reconnected(s, tx);
@@ -115,6 +142,7 @@ fn message(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
         // The first open: the link was never down, but the health poll can stand down now.
         Incoming::Opened => {
             reconnect::back(s);
+            crate::inbox_model::retry_failed_archived(s);
             let active_server = crate::servers::runtime::active(s).clone();
             crate::plugin_host::bridge::servers::on_stream_up(s, &active_server);
             crate::start_location::ask(s);
@@ -252,6 +280,7 @@ fn reply(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
         }
         Incoming::Children { sessions, .. } => s.children_listed(sessions),
         Incoming::Messages { session, messages } => {
+            s.pages.sync.server_read(&session);
             if s.queue.starts.has(&session) {
                 s.promote_start(&session, None, tx);
             }
@@ -334,7 +363,7 @@ fn reply(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
                 if s.queue.starts.has(&session) && s.unsent.state(&id) == Some(crate::send_failed::State::Failed) {
                     s.start_failed(&session, &id, &error, tx);
                 }
-            } else if s.queue.starts.is_cancelled(&session) {
+            } else if s.handle_cancelled_failed(&session) {
                 return false;
             } else if !s.start_failed(&session, &id, &error, tx) && !s.send_failed(&id, &error) {
                 status_toast::from_wire(s, error);
@@ -375,7 +404,7 @@ fn reply(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
             return message(s, Incoming::Opened, tx);
         }
         Incoming::Active(ids) => {
-            tx.instant();
+            tx.animated();
             // Overlay execution SSE events received while `Request::Active` was in flight so live
             // transitions supersede the snapshot (`packages/client/src/solid/data.ts:783-807`).
             let deltas = s.stops.active_sync.landed();
@@ -402,7 +431,7 @@ fn reply(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
         }
         Incoming::Projects(projects) => {
             s.session_search.invalidate();
-            tx.instant();
+            tx.animated();
             *s.projects = projects;
             s.sort_projects();
             s.list_unlisted_worktrees();

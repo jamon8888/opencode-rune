@@ -212,6 +212,8 @@ pub trait RestoreHost: opencode_kernel::AppEnv {
     fn sidecar_launch_waiting(&self) -> bool { false }
     /// Whether `id` is currently loaded only from the cold boot preview (`launch.cold_transcript`).
     fn is_cold_transcript(&self, _id: &str) -> bool { false }
+    /// Whether session `id` is actively running on the server or waiting on queued/unsettled work.
+    fn is_session_busy(&self, _id: &str) -> bool { false }
     /// Records the session whose transcript was seeded from the cold boot preview.
     fn set_cold_transcript(&mut self, _cold: Option<crate::ColdTranscript>) {}
     /// Whether messages older than session `id`'s loaded ones are still to read from its server.
@@ -251,6 +253,11 @@ pub trait RestoreHost: opencode_kernel::AppEnv {
     fn timeline_place(&self, _id: &str) -> Option<(String, f32)> { None }
     /// Persisted scroll places for `sessions` (`session_view::jump::Ends::places`).
     fn timeline_places(&self, _sessions: &[&str]) -> Vec<Place> { Vec::new() }
+    /// Read-only `(route_ver, tabs_ver, ends_ver, expanded_ver, any_detached)` stamp so
+    /// [`crate::places::poll_places`] can skip allocations on unchanged frames. When
+    /// `any_detached` is true, detached scroll offsets (`Recall`) can still move without bumping
+    /// `ends_ver`, so callers compare `timeline_places` directly while reusing `expanded_ver`.
+    fn places_stamp(&self) -> Option<(u64, u64, u64, u64, bool)> { None }
 
     /// Whether session `id`'s projected timeline currently contains `row`
     /// (`session_view::timeline::has_row`).

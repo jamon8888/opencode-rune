@@ -369,6 +369,10 @@ impl RestoreHost for App {
         self.launch.cold_transcript.as_ref().is_some_and(|cold| cold.id == id)
     }
 
+    fn is_session_busy(&self, id: &str) -> bool {
+        self.session_busy(id)
+    }
+
     fn set_cold_transcript(&mut self, cold: Option<ColdTranscript>) {
         self.launch.cold_transcript = cold;
     }
@@ -437,6 +441,19 @@ impl RestoreHost for App {
         self.timeline_fx.ends.places(sessions.iter().copied())
     }
 
+    fn places_stamp(&self) -> Option<(u64, u64, u64, u64, bool)> {
+        let ends = rune::Tracked::untracked(&self.timeline_fx.ends);
+        let shown = match rune::Tracked::untracked(&self.route) { Route::Session { id, .. } => Some(id.as_str()), _ => None };
+        let any_detached = rune::Tracked::untracked(&self.tabs).iter().filter(|t| !t.is_draft()).map(|t| t.id.as_str()).chain(shown).any(|id| !ends.at_end(id));
+        Some((
+            rune::Tracked::version(&self.route),
+            rune::Tracked::version(&self.tabs),
+            rune::Tracked::version(&self.timeline_fx.ends),
+            rune::Tracked::version(&self.timeline_fx.expanded),
+            any_detached,
+        ))
+    }
+
     fn timeline_has_row(&self, id: &str, row: &str) -> bool {
         self.transcripts.get(id).is_some_and(|t| session_view::timeline::has_row(self, t, row))
     }
@@ -459,6 +476,7 @@ impl RestoreHost for App {
     }
 
     fn on_copy_received(&mut self, id: &str) {
+        self.pages.sync.preview(id);
         if let Some(o) = &mut *self.opening
             && o.id == id
         {

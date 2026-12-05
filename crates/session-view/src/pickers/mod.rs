@@ -27,11 +27,12 @@ pub mod view;
 pub mod workspace;
 
 use std::collections::{HashMap, HashSet};
+use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 
 pub use opencode_kit::model::{AttachmentInput, Model};
 use opencode_kit::model::ModelRef;
-use rune::TextEdit;
+use rune::{TextEdit, Tracked};
 use serde_json::Value;
 
 use crate::popover::Highlight;
@@ -160,8 +161,6 @@ pub struct Item {
     pub latest: bool,
     /// Whether this row's section heads or follows inside the Console OpenCode group (`opencode#66848`).
     pub workspace: Option<WorkspaceRole>,
-    /// Optional workspace disambiguation badge when a managed provider is also connected directly.
-    pub workspace_badge: Option<String>,
 }
 
 impl Item {
@@ -174,8 +173,11 @@ pub const FAVORITES: &str = "Favorites";
 pub const RECENT: &str = "Recent";
 pub const FREE: &str = "Free";
 
+/// Server-scoped picker catalog (models, providers, integrations, limits, pricing, config, and
+/// agents). Stored inside its own [`Tracked`] cell on [`Pickers`] so per-server checkout swaps
+/// trade whole cells with `std::mem::swap` without bumping window-scoped UI state or itself.
 #[derive(Default)]
-pub struct Pickers {
+pub struct PickerCatalog {
     pub models: Vec<Model>,
     /// Provider names by id from the server's `/api/provider` (`console-openai-test` is
     /// "Anomaly / RITB"): what a model's group header says, and what a search matches.
@@ -186,8 +188,6 @@ pub struct Pickers {
     /// Each provider's `integrationID` from `/api/provider`, used to group Console workspace
     /// providers together (`providers/catalog/console.ts` `consoleProviderGroup`).
     pub provider_integrations: HashMap<String, String>,
-    /// Open popover menu from the model picker's OpenCode header (Account switcher or Go usage).
-    pub header_menu: workspace::HeaderMenu,
     /// The `model` the config names (`/api/config`, `configured.ts`).
     pub configured: Option<ModelRef>,
     /// Context windows in tokens by `provider:id`, from the fixture or the server's `/api/model`.
@@ -199,6 +199,13 @@ pub struct Pickers {
     pub agents: Vec<String>,
     /// Each agent's configured model (`/api/agent`'s `model`), which it switches to when picked.
     pub agent_models: HashMap<String, ModelRef>,
+}
+
+/// Window-scoped composer picker UI state (open overlay, search, highlight, picks, hover, prefs).
+#[derive(Default)]
+pub struct PickersState {
+    /// Open popover menu from the model picker's OpenCode header (Account switcher or Go usage).
+    pub header_menu: workspace::HeaderMenu,
     /// Explicit state machine for the open overlay (`Closed | Model | Menu`).
     pub menu: menu::State,
     pub search: TextEdit,
@@ -227,6 +234,31 @@ pub struct Pickers {
     pub composer_hovered: bool,
 }
 
+/// Per-server [`PickerCatalog`] and window-scoped [`PickersState`], split into two [`Tracked`]
+/// cells so per-server checkout swaps trade [`Self::catalog`] with `std::mem::swap` without
+/// bumping window-scoped picker UI state or itself.
+#[derive(Default)]
+pub struct Pickers {
+    /// Server-scoped catalog swapped whole-cell across server checkouts.
+    pub catalog: Tracked<PickerCatalog>,
+    state: Tracked<PickersState>,
+}
+
+impl Deref for Pickers {
+    type Target = PickersState;
+    #[inline]
+    fn deref(&self) -> &PickersState {
+        &self.state
+    }
+}
+
+impl DerefMut for Pickers {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut PickersState {
+        &mut self.state
+    }
+}
+
 fn wall_ms() -> i64 {
     // session-view does not depend on opencode-platform; rune::time::SystemTime is wasm32-safe for model release age checks.
     #[allow(clippy::disallowed_methods)]
@@ -234,20 +266,10 @@ fn wall_ms() -> i64 {
 }
 
 impl Pickers {
-    /// Swaps every server-scoped catalog field (models, providers, integrations, limits, pricing,
-    /// config, and agents) between two server halves without copying.
-    pub fn swap_server_catalog(&mut self, other: &mut Self) {
-        use std::mem::swap;
-        swap(&mut self.models, &mut other.models);
-        swap(&mut self.providers, &mut other.providers);
-        swap(&mut self.provider_order, &mut other.provider_order);
-        swap(&mut self.provider_integrations, &mut other.provider_integrations);
-        swap(&mut self.configured, &mut other.configured);
-        swap(&mut self.limits, &mut other.limits);
-        swap(&mut self.input_costs, &mut other.input_costs);
-        swap(&mut self.paid, &mut other.paid);
-        swap(&mut self.agents, &mut other.agents);
-        swap(&mut self.agent_models, &mut other.agent_models);
+    /// Reads the server-scoped catalog without subscribing the enclosing `rune::region`.
+    #[inline]
+    pub fn catalog_untracked(&self) -> &PickerCatalog {
+        Tracked::untracked(&self.catalog)
     }
 
     /// Records that this client sent `switchModel` for `session` to `model`
@@ -272,21 +294,27 @@ impl Pickers {
     }
 
     /// A session need not name its agent, so a pick and the server's confirmation compare
-    /// through the same default.
-    pub fn effective_agent<'a>(&'a self, agent: &'a str) -> &'a str {
+    /// through the same default (`packages/app/src/providers/models/selection.tsx:425-430`,
+    /// `packages/app/src/providers/models/agent.ts:5-7`). The server puts the configured
+    /// `default_agent` first in `/api/agent` (`packages/core/src/agent.ts:53-70`), falling back
+    /// to `build` and then the first selectable primary agent; when the agent picker is hidden,
+    /// `build` is preferred when available.
+    pub fn effective_agent<'a>(&'a self, agent: &'a str, show_agent: bool) -> &'a str {
         if !agent.is_empty() {
             return agent;
         }
-        if self.agents.iter().any(|a| a == "build") {
+        let cat = &*self.catalog;
+        if !show_agent && cat.agents.iter().any(|a| a == "build") {
             return "build";
         }
-        self.agents.first().map_or("build", String::as_str)
+        cat.agents.first().map_or("build", String::as_str)
     }
 
     pub(crate) fn manage_search_mut(&mut self) -> &mut TextEdit {
-        match &mut self.manage {
+        let st = &mut *self.state;
+        match &mut st.manage {
             Some(m) => &mut m.search,
-            None => &mut self.manage_scratch,
+            None => &mut st.manage_scratch,
         }
     }
 
@@ -296,18 +324,21 @@ impl Pickers {
     }
 
     pub fn load(&mut self, fixture: &Value) {
-        self.models = fixture["models"].as_array().into_iter().flatten().map(|v| {
-            let s = |key: &str| v[key].as_str().unwrap_or("").to_owned();
-            Model { key: format!("{}:{}", s("provider"), s("id")), id: s("id"), provider: s("provider"),
-                group: s("group"), name: s("name"), variants: v["variants"].as_array().into_iter().flatten()
-                    .filter_map(Value::as_str).map(str::to_owned).collect(), hidden: false, free: false, latest: false,
-                inputs: inputs(v), tools: v["capabilities"]["tools"].as_bool().unwrap_or(false), speed: speed::parse(&v["speed"]) }
-        }).collect();
-        speed::settle(&mut self.models);
+        {
+            let cat = &mut *self.catalog;
+            cat.models = fixture["models"].as_array().into_iter().flatten().map(|v| {
+                let s = |key: &str| v[key].as_str().unwrap_or("").to_owned();
+                Model { key: format!("{}:{}", s("provider"), s("id")), id: s("id"), provider: s("provider"),
+                    group: s("group"), name: s("name"), variants: v["variants"].as_array().into_iter().flatten()
+                        .filter_map(Value::as_str).map(str::to_owned).collect(), hidden: false, free: false, latest: false,
+                    inputs: inputs(v), tools: v["capabilities"]["tools"].as_bool().unwrap_or(false), speed: speed::parse(&v["speed"]) }
+            }).collect();
+            speed::settle(&mut cat.models);
+        }
         self.load_limits(&fixture["models"]);
         // A fixture may name its providers too, as the server's `/api/provider` does.
         self.load_providers(&fixture["providers"]);
-        self.agents = fixture["agents"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
+        self.catalog.agents = fixture["agents"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
     }
 
     /// The server's `/api/provider`: the name a model's group header says, where `/api/model`
@@ -315,51 +346,29 @@ impl Pickers {
     /// its id; the groups stay keyed by the id. A list that names nothing leaves
     /// the headers as they are, and a fixture may give one too.
     pub fn load_providers(&mut self, providers: &Value) {
-        self.provider_order = providers.as_array().into_iter().flatten().filter_map(|p| p["id"].as_str()).map(str::to_owned).collect();
-        self.providers = providers.as_array().into_iter().flatten().filter_map(|p| {
+        let cat = &mut *self.catalog;
+        cat.provider_order = providers.as_array().into_iter().flatten().filter_map(|p| p["id"].as_str()).map(str::to_owned).collect();
+        cat.providers = providers.as_array().into_iter().flatten().filter_map(|p| {
             let (id, name) = (p["id"].as_str()?, p["name"].as_str()?);
             (!name.is_empty() && name != id).then(|| (id.to_owned(), name.to_owned()))
         }).collect();
-        self.provider_integrations = providers.as_array().into_iter().flatten().filter_map(|p| {
+        cat.provider_integrations = providers.as_array().into_iter().flatten().filter_map(|p| {
             let (id, integration) = (p["id"].as_str()?, p["integrationID"].as_str()?);
             (!integration.is_empty()).then(|| (id.to_owned(), integration.to_owned()))
         }).collect();
-        if self.providers.is_empty() {
+        if cat.providers.is_empty() {
             return;
         }
         // The provider list may land after the models do.
-        for m in &mut self.models {
-            m.group = self.providers.get(&m.provider).cloned().unwrap_or_else(|| m.provider.clone());
+        for m in &mut cat.models {
+            m.group = cat.providers.get(&m.provider).cloned().unwrap_or_else(|| m.provider.clone());
         }
     }
 
-    /// Console workspace provider ids detected across all listed models' providers
-    /// (`packages/app/src/providers/catalog/console.ts` `consoleProviderGroup`,
-    /// `packages/app/src/providers/models/picker-sections.ts`). Computed over every listed model
-    /// so a search that hides `"opencode"` still keeps the workspace's providers together.
+    /// The OpenCode integration's provider ids, by id over every provider so a search that hides
+    /// `"opencode"` still keeps them together (`packages/app/src/providers/models/picker-sections.ts`).
     pub(crate) fn console_provider_ids(&self) -> HashSet<String> {
-        let mut by_id: HashMap<&str, &str> = HashMap::new();
-        for m in self.models.iter().filter(|m| m.speed.is_none()) {
-            by_id.entry(m.provider.as_str()).or_insert(m.group.as_str());
-        }
-        let Some(root_name) = by_id.get("opencode").copied() else {
-            return HashSet::new();
-        };
-        if self.provider_integrations.get("opencode").map(String::as_str) != Some("opencode") {
-            return HashSet::new();
-        }
-        let Some(workspace) = root_name.strip_suffix(" / OpenCode").map(str::trim).filter(|w| !w.is_empty()) else {
-            return HashSet::new();
-        };
-        let prefix = format!("{workspace} / ");
-        by_id
-            .into_iter()
-            .filter(|(id, name)| {
-                self.provider_integrations.get(*id).map(String::as_str) == Some("opencode")
-                    && name.starts_with(&prefix)
-            })
-            .map(|(id, _)| id.to_owned())
-            .collect()
+        workspace::console_provider_group(self).map(|g| g.provider_ids).unwrap_or_default()
     }
 
     /// The server's `/api/model` and `/api/agent` lists: variants are `{ id }` objects there.
@@ -375,16 +384,19 @@ impl Pickers {
         let listed: Vec<&Value> = models.as_array().into_iter().flatten()
             .filter(|v| v["enabled"].as_bool().unwrap_or(true) && v["status"].as_str() != Some("deprecated")).collect();
         let shown = shown_models(&listed, now);
-        let names = self.providers.clone();
-        self.models = listed.iter().map(|v| {
-            let (id, provider) = (s(v, "id"), s(v, "providerID"));
-            let key = format!("{provider}:{id}");
-            let name = s(v, "name");
-            Model { speed: speed::parse(&v["experimental"]["speed"]), hidden: !shown.contains(&key), free: is_free(v), latest: name.contains("(latest)"), inputs: inputs(v), tools: v["capabilities"]["tools"].as_bool().unwrap_or(false),
-                key, id, group: names.get(&provider).cloned().unwrap_or_else(|| provider.clone()), provider, name: name.replace("(latest)", "").trim().to_owned(),
-                variants: v["variants"].as_array().into_iter().flatten().filter_map(|x| x["id"].as_str().or(x.as_str())).map(str::to_owned).collect() }
-        }).collect();
-        speed::settle(&mut self.models);
+        {
+            let cat = &mut *self.catalog;
+            let names = cat.providers.clone();
+            cat.models = listed.iter().map(|v| {
+                let (id, provider) = (s(v, "id"), s(v, "providerID"));
+                let key = format!("{provider}:{id}");
+                let name = s(v, "name");
+                Model { speed: speed::parse(&v["experimental"]["speed"]), hidden: !shown.contains(&key), free: is_free(v), latest: name.contains("(latest)"), inputs: inputs(v), tools: v["capabilities"]["tools"].as_bool().unwrap_or(false),
+                    key, id, group: names.get(&provider).cloned().unwrap_or_else(|| provider.clone()), provider, name: name.replace("(latest)", "").trim().to_owned(),
+                    variants: v["variants"].as_array().into_iter().flatten().filter_map(|x| x["id"].as_str().or(x.as_str())).map(str::to_owned).collect() }
+            }).collect();
+            speed::settle(&mut cat.models);
+        }
         self.load_limits(models);
     }
 
@@ -392,8 +404,9 @@ impl Pickers {
         let s = |v: &Value, key: &str| v[key].as_str().unwrap_or("").to_owned();
         let agents: Vec<&Value> = agents.as_array().into_iter().flatten()
             .filter(|a| a["mode"].as_str() != Some("subagent") && !a["hidden"].as_bool().unwrap_or(false)).collect();
-        self.agents = agents.iter().filter_map(|a| a["id"].as_str()).map(str::to_owned).collect();
-        self.agent_models = agents.iter().filter_map(|a| {
+        let cat = &mut *self.catalog;
+        cat.agents = agents.iter().filter_map(|a| a["id"].as_str()).map(str::to_owned).collect();
+        cat.agent_models = agents.iter().filter_map(|a| {
             let m = &a["model"];
             let model = ModelRef { id: s(m, "id"), provider: s(m, "providerID"), variant: s(m, "variant") };
             (!model.id.is_empty()).then(|| (s(a, "id"), model))
@@ -405,7 +418,7 @@ impl Pickers {
     pub fn load_config(&mut self, config: &Value) {
         let list = config.as_array().or_else(|| config["data"].as_array());
         let last = list.into_iter().flatten().rfind(|e| e["type"] == "document" && !e["info"]["model"].is_null());
-        self.configured = last.map(|e| &e["info"]["model"]).and_then(|m| match m.as_str() {
+        self.catalog.configured = last.map(|e| &e["info"]["model"]).and_then(|m| match m.as_str() {
             Some(s) => s.split_once('/').map(|(provider, id)| ModelRef { id: id.to_owned(), provider: provider.to_owned(), variant: String::new() }),
             None => Some(ModelRef {
                 id: m["model"].as_str().unwrap_or("").to_owned(),
@@ -418,42 +431,45 @@ impl Pickers {
     /// Whether any connected provider beyond keyless free OpenCode Zen models is available
     /// (`providers/catalog/providers.ts:96-109`).
     pub fn has_paid_provider(&self) -> bool {
-        let connected = |id: &str| self.provider_order.is_empty() || self.provider_order.iter().any(|p| p == id);
-        self.provider_order.iter().any(|id| id != "opencode")
-            || self.models.iter().any(|m| connected(&m.provider) && (m.provider != "opencode" || !m.free))
+        let cat = &*self.catalog;
+        let connected = |id: &str| cat.provider_order.is_empty() || cat.provider_order.iter().any(|p| p == id);
+        cat.provider_order.iter().any(|id| id != "opencode")
+            || cat.models.iter().any(|m| connected(&m.provider) && (m.provider != "opencode" || !m.free))
     }
 
     /// Desktop's model when neither the session nor its agent names one (`selection.tsx:366-404`):
     /// the configured model, else the most recent pick, else the first model of the first
     /// connected provider, each only while a connected provider lists it.
     pub fn fallback_model(&self) -> Option<ModelRef> {
-        let connected = |provider: &str| self.provider_order.is_empty() || self.provider_order.iter().any(|p| p == provider);
-        let find = |provider: &str, id: &str| self.models.iter().find(|m| m.provider == provider && m.id == id && connected(provider));
+        let cat = &*self.catalog;
+        let connected = |provider: &str| cat.provider_order.is_empty() || cat.provider_order.iter().any(|p| p == provider);
+        let find = |provider: &str, id: &str| cat.models.iter().find(|m| m.provider == provider && m.id == id && connected(provider));
         let pick = |m: &Model| ModelRef { id: m.id.clone(), provider: m.provider.clone(), variant: String::new() };
-        let configured = self.configured.clone().filter(|c| find(&c.provider, &c.id).is_some());
+        let configured = cat.configured.clone().filter(|c| find(&c.provider, &c.id).is_some());
         configured
             .or_else(|| self.prefs.recent.iter().find_map(|k| k.split_once(':').and_then(|(p, id)| find(p, id))).map(pick))
-            .or_else(|| match self.provider_order.is_empty() {
-                true => self.models.first().map(pick),
-                false => self.provider_order.iter().find_map(|p| self.models.iter().find(|m| m.provider == *p)).map(pick),
+            .or_else(|| match cat.provider_order.is_empty() {
+                true => cat.models.first().map(pick),
+                false => cat.provider_order.iter().find_map(|p| cat.models.iter().find(|m| m.provider == *p)).map(pick),
             })
     }
 
     /// Reads `limit.context` from a list of models, keyed by `provider` or `providerID`.
     pub fn load_limits(&mut self, models: &Value) {
+        let cat = &mut *self.catalog;
         for m in models.as_array().into_iter().flatten() {
             let provider = m["providerID"].as_str().or(m["provider"].as_str()).unwrap_or("");
             if let (Some(id), Some(n)) = (m["id"].as_str(), m["limit"]["context"].as_u64()) {
-                self.limits.insert(format!("{provider}:{id}"), n);
+                cat.limits.insert(format!("{provider}:{id}"), n);
             }
             // Desktop's `showCost`: any tier's input, output or cache costs something.
             let costs = m["cost"].as_array().cloned().unwrap_or_else(|| vec![m["cost"].clone()]);
             if let (Some(id), Some(input)) = (m["id"].as_str(), costs.iter().find(|c| c.get("tier").is_none()).or(costs.first()).and_then(|c| c["input"].as_f64())) {
-                self.input_costs.insert(format!("{provider}:{id}"), input);
+                cat.input_costs.insert(format!("{provider}:{id}"), input);
             }
             let paid = costs.iter().any(|c| [&c["input"], &c["output"], &c["cache"]["read"], &c["cache"]["write"]].iter().any(|v| v.as_f64().is_some_and(|x| x > 0.0)));
             if let (Some(id), true) = (m["id"].as_str(), paid) {
-                self.paid.insert(format!("{provider}:{id}"));
+                cat.paid.insert(format!("{provider}:{id}"));
             }
         }
     }
@@ -489,12 +505,13 @@ impl Pickers {
     /// asks the selected model (`destination.ts:25`, `session/composer/controller.ts:79`); neither
     /// for a model the server doesn't list.
     pub fn attachment_input(&self, m: &ModelRef) -> AttachmentInput {
-        let has = |kind: &str| self.models.iter().any(|x| x.id == m.id && x.provider == m.provider && x.inputs.iter().any(|i| i == kind));
+        let models = &self.catalog.models;
+        let has = |kind: &str| models.iter().any(|x| x.id == m.id && x.provider == m.provider && x.inputs.iter().any(|i| i == kind));
         AttachmentInput { image: has("image"), pdf: has("pdf") }
     }
 
     pub fn model_name(&self, m: &ModelRef) -> String {
-        self.models.iter().find(|x| x.id == m.id && x.provider == m.provider).map_or_else(|| m.display(), |x| x.name.clone())
+        self.catalog.models.iter().find(|x| x.id == m.id && x.provider == m.provider).map_or_else(|| m.display(), |x| x.name.clone())
     }
 
     /// The provider before the model's name in the composer (`composerProviderName`): its
@@ -503,7 +520,7 @@ impl Pickers {
         if m.provider.is_empty() || m.provider == "opencode" {
             return None;
         }
-        Some(self.providers.get(&m.provider).cloned().unwrap_or_else(|| m.provider.clone()))
+        Some(self.catalog.providers.get(&m.provider).cloned().unwrap_or_else(|| m.provider.clone()))
     }
 }
 

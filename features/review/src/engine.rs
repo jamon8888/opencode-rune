@@ -81,9 +81,31 @@ pub fn poll(host: &mut dyn ReviewHost, tx: &mut Tx) -> bool {
     }
     let now = Instant::now();
     let effect = match host.review().refresh {
-        Refresh::Idle => RefreshEffect::None,
-        Refresh::Waiting(due) if now < due => RefreshEffect::WakeAfter(due - now),
-        Refresh::Due | Refresh::Waiting(_) => host.review_mut().refresh.step(RefreshEvent::Poll(now)),
+        Refresh::Idle => {
+            host.review().wake_due.set(None);
+            RefreshEffect::None
+        }
+        Refresh::Waiting(due) if now < due => {
+            let delay = due - now;
+            let clock = host.clock();
+            let already = matches!(
+                host.review().wake_due.get(),
+                Some((armed_due, due_clock))
+                    if armed_due == due
+                        && due_clock > clock + 1e-3
+                        && due_clock - clock <= delay.as_secs_f64() + 0.5
+            );
+            if already {
+                RefreshEffect::None
+            } else {
+                host.review().wake_due.set(Some((due, clock + delay.as_secs_f64())));
+                RefreshEffect::WakeAfter(delay)
+            }
+        }
+        Refresh::Due | Refresh::Waiting(_) => {
+            host.review().wake_due.set(None);
+            host.review_mut().refresh.step(RefreshEvent::Poll(now))
+        }
     };
     match effect {
         RefreshEffect::WakeAfter(delay) => tx.wake_after(delay),
