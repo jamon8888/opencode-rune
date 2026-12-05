@@ -1,4 +1,4 @@
-<!-- codemap:fingerprint:a16bd49007ef099df8e9ebc3ccc53382781d772c909e9d45f3c2330ee635eaee -->
+<!-- codemap:fingerprint:61fb4d9f7d4a64f2ecfb4416bf4220cd4314876c8ac8abd1332db87d6ea34baa -->
 # Code map — integration
 
 > **Generated file.** Rebuilt from the working tree and the basemind index by
@@ -16,8 +16,8 @@
 
 ## Repository at a glance
 
-- **Files:** 1807 · **Lines:** 526156 · **Bytes:** 21765545
-- **Working tree:** 2 non-clean path(s)
+- **Files:** 1810 · **Lines:** 526410 · **Bytes:** 21778746
+- **Working tree:** 0 non-clean path(s)
 - **HTTP routes:** 0 across 0 files ()
 
 ### Languages
@@ -25,9 +25,9 @@
 | Language | Files | Lines | Bytes |
 |---|---:|---:|---:|
 | rust | 1596 | 467778 | 19448483 |
-| javascript | 110 | 34294 | 1290496 |
+| javascript | 112 | 34432 | 1295909 |
 | typescript | 16 | 13597 | 560997 |
-| bash | 56 | 6125 | 272396 |
+| bash | 57 | 6241 | 280184 |
 | powershell | 15 | 1996 | 93433 |
 | python | 9 | 1840 | 79634 |
 | wgsl | 3 | 343 | 12829 |
@@ -46,6 +46,7 @@
 | `.github` | 22 | 4018 | bash |
 | `perf` | 6 | 750 | typescript |
 | `docs` | 1 | 717 | javascript |
+| `prototypes` | 3 | 254 | javascript |
 
 ### Build manifests
 
@@ -112,13 +113,13 @@
 
 ### Recent commits (top 10)
 
-- `17d0293f6eb0` chore: configure agent workflow and chart Privacy Shield
-- `8bb31a90044e` Remove temporary Actions dispatch probe
-- `9c142529eaad` Limit upstream sync to schedule and manual runs
-- `c3d395f31026` Fix invalid YAML in upstream sync workflow
-- `9f24e8982805` Diagnose GitHub Actions workflow registration
-- `2a2a766eaba3` Fix workflow event parsing on GitHub
-- `f7c2ce919397` Enable upstream sync workflow triggers
-- `c61348d4d113` ci: automate upstream development and release sync
-- `4f0bb5d125bb` fix(settings): flag worktree deletion as unchecked when project checkout is gone (#2305)
-- `558d7b756b5a` perf(pgo): re-key Windows and Apple silicon profiles for Rune 6f0df42b (#2303)
+- `737284fd1fbf` docs: record Codex and Claude Hacienda relay probe
+- `38b53372dccc` docs: record passing per-message Hacienda relay
+- `57b0769f8b80` spike: verify stable Hacienda pseudonyms
+- `4e8cdcd9f592` spike: redact each CLI message with Hacienda
+- `893ad96cdc74` docs: track Hacienda GLiNER coverage limit
+- `12594dfd887c` docs: record full-payload redaction failure
+- `e2d4ab222759` spike: route CLI through Hacienda redaction relay
+- `8debe94ed9ab` docs: record Hacienda relay probe outcome
+- `153aa8078f72` docs: record split-network relay evidence
+- `fd8af295a3d7` docs: track scoped Privacy Shield issues
