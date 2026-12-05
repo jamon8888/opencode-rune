@@ -3,7 +3,7 @@ set -euo pipefail
 
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 runtime=${CONTAINER_RUNTIME:-podman}
-image=${PROBE_IMAGE:-node:22-bookworm-slim}
+image=${PROBE_IMAGE:-node:22-trixie-slim}
 binary=$(readlink -f "${OPENCODE_BIN:-$(command -v opencode)}")
 : "${HACIENDA_BIN:?set HACIENDA_BIN to the candidate Hacienda executable}"
 : "${HACIENDA_MODEL_DIR:?set HACIENDA_MODEL_DIR to the local GLiNER checkpoint directory}"
@@ -112,5 +112,10 @@ test "$cli_status" -eq 0
 
 relay_audit=$("$runtime" exec "$relay" node -e 'fetch("http://127.0.0.1:8080/audit").then(r=>r.json()).then(x=>process.stdout.write(JSON.stringify(x)))')
 provider_audit=$("$runtime" exec "$provider" node -e 'fetch("http://127.0.0.1:8182/audit").then(r=>r.json()).then(x=>process.stdout.write(JSON.stringify(x)))')
+provider_requests=$(node -e 'process.stdout.write(String(JSON.parse(process.argv[1]).requests))' "$provider_audit")
+"$runtime" stop "$hacienda" >/dev/null
+offline_status=$("$runtime" exec "$relay" node -e 'fetch("http://127.0.0.1:8080/v1/chat/completions",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({messages:[{role:"user",content:"Jean Dupont jean.dupont@example.test +33 6 12 34 56 78"}]})}).then(r=>process.stdout.write(String(r.status)))')
+offline_provider_audit=$("$runtime" exec "$provider" node -e 'fetch("http://127.0.0.1:8182/audit").then(r=>r.json()).then(x=>process.stdout.write(JSON.stringify(x)))')
 printf 'cli_exit=%s\nrelay=%s\nprovider=%s\n' "$cli_status" "$relay_audit" "$provider_audit"
-node -e 'const r=JSON.parse(process.argv[1]),p=JSON.parse(process.argv[2]),exit=Number(process.argv[3]); if(exit!==0||r.requests<1||r.rawAtRelay<1||r.transformed<1||r.haciendaCalls<1||r.redactionErrors!==0||r.providerErrors!==0||p.requests<1||p.rawCanaries!==0||p.pseudonymTokens<3) process.exit(1)' "$relay_audit" "$provider_audit" "$cli_status"
+printf 'hacienda_offline_status=%s provider_after_hacienda_stop=%s\n' "$offline_status" "$offline_provider_audit"
+node -e 'const r=JSON.parse(process.argv[1]),p=JSON.parse(process.argv[2]),after=JSON.parse(process.argv[3]),exit=Number(process.argv[4]),offline=Number(process.argv[5]),beforeRequests=Number(process.argv[6]); if(exit!==0||r.requests<1||r.rawAtRelay<1||r.transformed<1||r.haciendaCalls<1||r.redactionErrors!==0||r.providerErrors!==0||p.requests<1||p.rawCanaries!==0||p.pseudonymTokens<3||offline!==502||after.requests!==beforeRequests||after.rawCanaries!==0) process.exit(1)' "$relay_audit" "$provider_audit" "$offline_provider_audit" "$cli_status" "$offline_status" "$provider_requests"
