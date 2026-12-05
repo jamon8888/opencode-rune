@@ -1,4 +1,4 @@
-<!-- codemap:fingerprint:eeabeb2759fc8251eb26fcbf488bf504559e3977b2abc913090973edad7d9024 -->
+<!-- codemap:fingerprint:37c043622d7fe96aa4867c5bbc12aea9293e32ee2efc773ccc7bce40d83b4790 -->
 # Code map — integration
 
 > **Generated file.** Rebuilt from the working tree and the basemind index by
@@ -113,6 +113,7 @@
 
 ### Recent commits (top 10)
 
+- `0e5e89b2abf3` docs: record Codex tool cycle egress proof
 - `c5d79c100134` docs: record Claude relay feasibility
 - `551f90d8a879` docs: record Codex tool result mediation
 - `d343546a6ba3` docs: record Codex media egress refusal
@@ -122,4 +123,3 @@
 - `6a7083382e93` docs: refresh code map
 - `a5b96d292625` docs: record synthetic OAuth Hacienda PII probe
 - `f5981077603f` docs: refresh code map
-- `386c80d3ca78` docs: clarify Codex credential transit boundary
