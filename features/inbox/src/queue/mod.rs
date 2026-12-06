@@ -36,6 +36,7 @@ pub struct EditWire {
     pub agents: Vec<AgentInput>,
     pub skills: Vec<SkillInput>,
     pub files: Vec<FileInput>,
+    pub attachment_mentions: HashMap<String, Vec<opencode_kit::prompt::Mention>>,
 }
 
 /// Object-safe host boundary for the session prompt queue strip, edit-in-composer workflow,
@@ -105,7 +106,8 @@ pub trait QueueHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback {
         false
     }
     /// Optional flight gate holding `Pending` invisible while a steered bubble flies into place.
-    fn pending_launch_gate(&self) -> Option<rune::Live<f32>> {
+    fn pending_launch_gate(&self, prompt: &str) -> Option<rune::Live<f32>> {
+        let _ = prompt;
         None
     }
     /// Builds the write used to send `prompt` to `session` (`Send`).

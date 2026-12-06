@@ -108,6 +108,8 @@ pub trait SendFailedHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback
 
     /// Whether the window currently shows `session` on the checked-out server (`Route::here`).
     fn is_session_here(&self, session: &str) -> bool;
+    /// Whether this window holds an active pending start for `session` (`Starts::has`).
+    fn is_session_starting(&self, _session: &str) -> bool { false }
 
     /// Active composer text editor.
     fn composer(&self) -> &TextEdit;
@@ -271,6 +273,11 @@ impl Log {
     /// Most recent outbox entry ID recorded for `session`, if any.
     pub fn latest_for_session(&self, session: &str) -> Option<&str> {
         self.sent.iter().rev().find(|s| s.session == session).map(|s| s.id.as_str())
+    }
+
+    /// True while `session` has any unresolved, failed, or recoverable outbox entry (excludes `Accepted`).
+    pub fn has_unresolved_for_session(&self, session: &str) -> bool {
+        self.sent.iter().any(|s| s.session == session && s.phase != Phase::Accepted)
     }
 
     /// True while the outbox holds a live create write (`Start` or `Worktree`) for `session`.

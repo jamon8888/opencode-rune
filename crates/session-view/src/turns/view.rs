@@ -11,7 +11,7 @@ use crate::activity::{event_row, events, label as activity};
 use crate::detail::Category;
 use crate::focus::FocusExt;
 use crate::palette::Pal;
-use crate::style::{HOVER_FADE, ThoughtPart, arrow, reasoning_at};
+use crate::style::{HOVER_FADE, ThoughtPart, arrow, reasoning_in_row};
 
 /// Between an open group's label and its first step, and between items inside an open group:
 /// 16 from text to text (`--tool-content-gap: var(--timeline-gap-s)`,
@@ -28,8 +28,8 @@ const TRIGGER_INSET: f32 = 6.0;
 /// any stuck file header) starts: `GROUP_GAP` less the trigger's 6 pt bottom overhang
 /// (`timeline-next.css:487-494`, `16 + 6 + 20 = 42` total below `sticky_top`).
 const HEADER_PAD: f32 = GROUP_GAP - TRIGGER_INSET;
-/// A step's least height when a shut group is measured for the pinned end's sweep cap: its 28 pt
-/// trigger row, so a dozen steps already count as tall enough to hold the header.
+/// A step's least height for the pinned-end collapse sweep cap when the open row has not yet been
+/// measured: its 28 pt trigger row.
 const STEP_HINT: f32 = 28.0;
 
 /// The folded row (`ContextGroup`): its label, and when open, every step in order, 14 in from a
@@ -57,8 +57,8 @@ pub fn group<S: TimelineHost>(
     extra_after: &std::collections::HashSet<&str>,
 ) -> El {
     if steps.iter().all(|st| matches!(st, Step::Thought { .. })) {
-        let foot = thought_foot(s, live, false, steps);
-        return thoughts(s, p, steps, live, false, fade).pb((TRIGGER_INSET - foot).max(0.0));
+        let foot = thought_foot(s, steps);
+        return thoughts_in_row(s, p, steps, live, false, fade, crate::style::sticky_top(), Some(key)).pb((TRIGGER_INSET - foot).max(0.0));
     }
     let work = activity::work_events(steps);
     let work_only = !work.is_empty() && steps.iter().all(is_work);
@@ -118,7 +118,7 @@ pub fn group<S: TimelineHost>(
     // A card of files or an expanded thought in the group holds headers that stick under this one
     // (Desktop's `--sticky-accordion-top`, `message-part.css:1330-1332`, `opencode#65246`).
     let files = steps.iter().any(|st| file_tool(st) || matches!(st, Step::Change { file, .. } if crate::tools::script::is_card(file)));
-    let open_thought = (open || shutting) && has_open_thought(s, live, steps);
+    let open_thought = (open || shutting) && has_open_thought(s, steps);
     if open || shutting {
         trigger = trigger.fill(p.bg_base).sticky_top(crate::style::sticky_top());
         trigger = if files || open_thought {
@@ -140,7 +140,7 @@ pub fn group<S: TimelineHost>(
     // The arrow shows while the pointer is over the label, and always while open.
     let a = el().key("arrow").w(16.0).h(24.0).ml(2.0).center().child(arrow(p, open));
     trigger = trigger.child(if open || crate::style::hover_none() { a } else { a.group_opacity(0.0, 1.0) });
-    let mut c = col().w_full().child(trigger);
+    let mut c = col().w_full().min_w(0.0).child(trigger);
     if open || shutting {
         // A file header in the steps sticks under the label and the gap under it.
         let top = crate::style::sticky_top();
@@ -346,23 +346,22 @@ fn file_run_foot_is_flush(steps: &[Step], output_after: &std::collections::HashM
 
 /// Whether a thought run is expanded with non-empty text (and thus shows its body and pins its
 /// sticky header).
-fn thought_is_open<S: TimelineHost>(s: &S, live: bool, thinking: bool, steps: &[Step]) -> bool {
+fn thought_is_open<S: TimelineHost>(s: &S, steps: &[Step]) -> bool {
     let Some(Step::Thought { msg, index, .. }) = steps.first() else { return false };
     let has_details = steps.iter().any(|st| matches!(st, Step::Thought { body, .. } if !body.trim().is_empty()));
-    let thinking = thinking || (live && unfinished(steps));
     let key = format!("r-{msg}-{index}");
     // Shutting, it still holds its open padding until the fold lands, so nothing under it jumps
     // 400 ms before it moves.
-    has_details && (crate::disclosure::is_open(s, &key, thinking && s.timeline_detail().expanded(Category::Thinking)) || crate::disclosure::is_shutting(s, &key))
+    has_details && (crate::disclosure::is_open(s, &key, s.timeline_detail().expanded(Category::Thinking)) || crate::disclosure::is_shutting(s, &key))
 }
 
 /// Whether any run of thoughts in `steps` is expanded with non-empty text.
-fn has_open_thought<S: TimelineHost>(s: &S, live: bool, steps: &[Step]) -> bool {
+fn has_open_thought<S: TimelineHost>(s: &S, steps: &[Step]) -> bool {
     let mut i = 0;
     while i < steps.len() {
         if matches!(steps[i], Step::Thought { .. }) {
             let n = steps[i..].iter().take_while(|st| matches!(st, Step::Thought { .. })).count();
-            if thought_is_open(s, live, false, &steps[i..i + n]) {
+            if thought_is_open(s, &steps[i..i + n]) {
                 return true;
             }
             i += n;
@@ -375,12 +374,11 @@ fn has_open_thought<S: TimelineHost>(s: &S, live: bool, steps: &[Step]) -> bool 
 
 /// Visual bottom overhang of a thought row (`TRIGGER_INSET` while shut, prose bottom half-leading
 /// while open).
-fn thought_foot<S: TimelineHost>(s: &S, live: bool, thinking: bool, steps: &[Step]) -> f32 {
+fn thought_foot<S: TimelineHost>(s: &S, steps: &[Step]) -> f32 {
     let Some(Step::Thought { msg, index, .. }) = steps.first() else { return TRIGGER_INSET };
     let has_details = steps.iter().any(|st| matches!(st, Step::Thought { body, .. } if !body.trim().is_empty()));
-    let thinking = thinking || (live && unfinished(steps));
     let key = format!("r-{msg}-{index}");
-    let open = has_details && crate::disclosure::is_open(s, &key, thinking && s.timeline_detail().expanded(Category::Thinking));
+    let open = has_details && crate::disclosure::is_open(s, &key, s.timeline_detail().expanded(Category::Thinking));
     if open { crate::timeline::rhythm::prose_insets().1 } else { TRIGGER_INSET }
 }
 
@@ -415,7 +413,7 @@ fn step_foot<S: TimelineHost>(
     let Some(first) = steps.first() else { return TRIGGER_INSET };
     match first {
         st if is_work(st) => TRIGGER_INSET,
-        Step::Thought { .. } => thought_foot(s, live, false, steps),
+        Step::Thought { .. } => thought_foot(s, steps),
         Step::Notice(_) => 0.0,
         Step::Text { body } => crate::timeline::rhythm::prose_bottom_trim(body),
         st if grouped_read(st) || named_skill(st) => TRIGGER_INSET,
@@ -487,8 +485,11 @@ fn step_item<S: TimelineHost>(
         }
         // A 28 pt thought trigger has `TRIGGER_INSET` (6 pt) top overhang above its 16 pt line, so
         // subtracting it aligns the stuck trigger with its resting spot `GROUP_GAP` under the group
-        // header with zero jump.
-        Step::Thought { .. } => thoughts_at(s, p, steps, live, false, fade, (cx.sticky - TRIGGER_INSET).max(0.0)),
+        // header with zero jump. Inside an open group, the nested row's key is its own `r-*` key.
+        Step::Thought { msg, index, .. } => {
+            let rkey = format!("r-{msg}-{index}");
+            thoughts_in_row(s, p, steps, live, false, fade, (cx.sticky - TRIGGER_INSET).max(0.0), Some(&rkey))
+        }
         // No vertical padding on grouped notices (`timeline-next/row.tsx:1066`, `opencode#67760`).
         Step::Notice(n) => col().key(format!("notice-{}", n.id)).w_full().child(crate::turn_errors::notice(s, p, n, crate::compaction::Run::default())),
         // Commentary is keyed by its place among the group's steps, as it has no id.
@@ -537,17 +538,17 @@ fn unfinished(steps: &[Step]) -> bool {
 }
 
 /// Thoughts one after another (`ThoughtRow`, anomalyco/opencode#66349): "Thought" and how long
-/// they took together, opening to each in turn; one thought is the same row. Settled, it starts
-/// shut. It reads Thinking and streams in view where Timeline detail expands thinking
-/// (`thoughtOpens`) while the model is writing one of them (`live`, the turn runs), or while the
-/// row stands at the end of a running turn (`thinking`: `TimelineRow.Thinking`). Its first
-/// thought's key holds it open or shut (`row.tsx`: `group.refs[0].partID`), in a group and on
-/// its own row alike.
+/// they took together, opening to each in turn; one thought is the same row. Untouched, it opens
+/// wherever Timeline detail expands thinking, live and settled alike. It reads Thinking while the
+/// model is writing one of them (`live`, the turn runs), or while the row stands at the end of a
+/// running turn (`thinking`: `TimelineRow.Thinking`). Its first thought's key holds it open or
+/// shut (`row.tsx`: `group.refs[0].partID`), in a group and on its own row alike.
 pub fn thoughts<S: TimelineHost>(s: &S, p: &Pal, steps: &[Step], live: bool, thinking: bool, fade: f32) -> El {
-    thoughts_at(s, p, steps, live, thinking, fade, crate::style::sticky_top())
+    thoughts_in_row(s, p, steps, live, thinking, fade, crate::style::sticky_top(), None)
 }
 
-fn thoughts_at<S: TimelineHost>(s: &S, p: &Pal, steps: &[Step], live: bool, thinking: bool, fade: f32, sticky: f32) -> El {
+#[allow(clippy::too_many_arguments)]
+fn thoughts_in_row<S: TimelineHost>(s: &S, p: &Pal, steps: &[Step], live: bool, thinking: bool, fade: f32, sticky: f32, row_key: Option<&str>) -> El {
     let Some(Step::Thought { msg, index, .. }) = steps.first() else { return col() };
     let key = format!("r-{msg}-{index}");
     let thinking = thinking || (live && unfinished(steps));
@@ -568,8 +569,8 @@ fn thoughts_at<S: TimelineHost>(s: &S, p: &Pal, steps: &[Step], live: bool, thin
         })
         .sum();
     let secs = took.filter(|_| !thinking).map(|ms| (ms as f64 / 1000.0).round() as i64);
-    let open = crate::disclosure::is_open(s, &key, thinking && s.timeline_detail().expanded(Category::Thinking));
-    reasoning_at::<S>(s, p, &key, &parts, secs, thinking, open, fade, sticky).key(key)
+    let open = crate::disclosure::is_open(s, &key, s.timeline_detail().expanded(Category::Thinking));
+    reasoning_in_row::<S>(s, p, &key, row_key, &parts, secs, thinking, open, fade, sticky).key(key)
 }
 
 /// An events row on its own (`TimelineEventRow`), keyed `key`: subagents and background shells
@@ -607,21 +608,40 @@ pub fn block_row<S: TimelineHost>(
     let placement = super::script_output_for_blocks(blocks, flat);
     match blocks.get(block) {
         Some(super::Block::Group { key, steps, at }) => group(s, p, session, key, steps, at, turn, live, fade, &placement.after_changes).pt(pt),
-        Some(super::Block::Events { key, steps }) => events(s, p, session, key, steps).pt(pt),
+        Some(super::Block::Events { key, steps, .. }) => events(s, p, session, key, steps).pt(pt),
         Some(super::Block::Subagent { step, .. }) => subagent(s, p, session, step).pt(pt),
-        Some(super::Block::Question { id, status, input, metadata }) => crate::question_row::view(s, p, session, id, status, input, metadata).pt(pt),
-        Some(super::Block::Thought { steps, live: thinking, .. }) => {
-            let foot = thought_foot(s, live, live && *thinking, steps);
-            thoughts(s, p, steps, live, live && *thinking, fade).pt(pt).pb((TRIGGER_INSET - foot).max(0.0))
-        }
+        Some(super::Block::Question { id, status, input, metadata, .. }) => crate::question_row::view(s, p, session, id, status, input, metadata).pt(pt),
+        Some(super::Block::Thought { steps, live: thinking, .. }) => thought_row(s, p, steps, live, *thinking, fade, pt),
         Some(super::Block::Calls { kind, steps, .. }) => {
             let after = *kind == Calls::One
                 && steps.first().and_then(Step::tool_ref).is_some_and(|t| placement.after_changes.contains(t.id));
-            let foot = calls_foot(s, session, live, *kind, steps, after, &placement.output_after);
-            calls(s, p, session, *kind, steps, live, after, &placement.output_after).pt(pt).pb((TRIGGER_INSET - foot).max(0.0))
+            calls_row(s, p, session, *kind, steps, live, after, &placement.output_after, pt)
         }
         _ => col(),
     }
+}
+
+/// Standalone thought block with its bottom overhang trim applied (`Block::Thought`).
+pub fn thought_row<S: TimelineHost>(s: &S, p: &Pal, steps: &[Step], live: bool, thinking: bool, fade: f32, pt: f32) -> El {
+    let foot = thought_foot(s, steps);
+    thoughts(s, p, steps, live, live && thinking, fade).pt(pt).pb((TRIGGER_INSET - foot).max(0.0))
+}
+
+/// Standalone calls block with its bottom overhang trim applied (`Block::Calls`).
+#[allow(clippy::too_many_arguments)]
+pub fn calls_row<S: TimelineHost>(
+    s: &S,
+    p: &Pal,
+    session: &str,
+    kind: Calls,
+    steps: &[Step],
+    live: bool,
+    after_changes: bool,
+    output_after: &std::collections::HashMap<String, (&str, String)>,
+    pt: f32,
+) -> El {
+    let foot = calls_foot(s, session, live, kind, steps, after_changes, output_after);
+    calls(s, p, session, kind, steps, live, after_changes, output_after).pt(pt).pb((TRIGGER_INSET - foot).max(0.0))
 }
 
 /// Calls on their own row (`AssistantContent`, `SessionReadToolGroup`, `FileGroup`), drawn as

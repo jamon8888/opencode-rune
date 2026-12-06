@@ -60,6 +60,13 @@ pub(crate) static CODE_WRAP: opencode_kernel::Slot<std::collections::HashMap<Str
 /// This window's display math: its wake when an equation finishes, and its say in when cached
 /// bitmaps go (`rune_kit::math::Client`).
 pub(crate) static MATH: opencode_kernel::Slot<rune_kit::math::Client> = opencode_kernel::Slot::new();
+/// Whether AppKit is saving the main window frame yet (`rune_mac::remember_frame`).
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) static FRAMED: opencode_kernel::Slot<bool> = opencode_kernel::Slot::new();
+/// Monotonic fixture send counter for synthetic reply/prompt IDs.
+pub(crate) static FIXTURE_SENDS: opencode_kernel::Slot<u32> = opencode_kernel::Slot::new();
+/// The subagent call whose row is under the pointer, its chevron slid in (`subagent_card`).
+pub(crate) static AGENT_HOVER: opencode_kernel::Slot<Option<String>> = opencode_kernel::Slot::new();
 
 #[derive(Default)]
 pub struct App {
@@ -88,7 +95,9 @@ pub struct App {
     /// The tab layout's switch and the collapsed sidebar's peek (`layout_state.rs`).
     pub layout: rune::Tracked<layout_state::Shell>,
     /// The Inbox layout's request times, branches and height (`inbox_model.rs`).
-    pub sidebar_inbox: rune::Tracked<inbox_model::SidebarInbox>,
+    pub sidebar_inbox: inbox_model::SidebarInbox,
+    /// Untracked sidebar inbox focus-rescue state machine (`session/inbox/focus.rs`).
+    pub(crate) inbox_focus: crate::session::inbox::focus::FocusRescue,
     /// UI zoom, 1.0 = 100% (see `view::app`).
     pub zoom: rune::Tracked<f32>,
     /// Changed files' diffs (`turn_diffs.rs`).
@@ -118,10 +127,10 @@ pub struct App {
     pub sidebar_w: rune::Tracked<f32>,
     pub composer: rune::Tracked<TextEdit>,
     pub search: rune::Tracked<TextEdit>,
-    pub project_state: rune::Tracked<Box<projects::ProjectsState>>,
+    pub project_state: Box<projects::ProjectsState>,
     pub settings: rune::Tracked<settings::Settings>,
-    /// Server requests on their way back (`jobs`).
-    pub(crate) jobs: rune::Tracked<jobs::Jobs>,
+    /// Server requests on their way back (`jobs`); untracked imperative I/O queues and `picker_reads`.
+    pub(crate) jobs: jobs::Jobs,
     /// Prompts sent and not yet seen back, for rolling a failed one back (`send_failed.rs`).
     pub unsent: rune::Tracked<send_failed::Log>,
     /// Wall-clock milliseconds for relative times (fixture: its own fixed "now").
@@ -132,7 +141,7 @@ pub struct App {
     /// The plugins: their panels, commands, menus, settings and MCP tools (`plugin_host`).
     pub plugins: rune::Tracked<Box<plugin_host::PluginHost>>,
     /// The server the window works against now and its halves of the others (`servers::runtime`).
-    pub checkout: rune::Tracked<servers::runtime::Checkout>,
+    pub checkout: servers::runtime::Checkout,
     /// The session header's location card: each folder's branch once read.
     pub location: rune::Tracked<view::location::Location>,
     /// Which window this is, and what it keeps of itself (`windows`).
@@ -421,6 +430,7 @@ impl App {
         crate::background_notice::sync_keep_running(self.settings.keep_service_running);
         *self.layout = layout_state::Shell::at_rest(self.settings.effective_tab_layout());
         tabs::pins::restore(self);
+        tabs::snooze::restore(self);
         crate::shell::navigation::groups::restore(self);
         tabs::navigation_switch::restore(self);
         view::sidebar::recent_view::restore(self);

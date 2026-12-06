@@ -215,9 +215,15 @@ impl App {
         if archived && self.sidebar_inbox.shown.as_ref().is_some_and(|(k, _)| k == &current) {
             return;
         }
-        self.sidebar_inbox.shown = Some((current, keys));
+        if self.sidebar_inbox.state_untracked()
+            .shown
+            .as_ref()
+            .is_none_or(|(k, ks)| *k != current || *ks != keys)
+        {
+            self.sidebar_inbox.shown = Some((current, keys));
+        }
         let card_order = super::focus::visible_card_keys(self);
-        self.sidebar_inbox.focus.note_order(card_order);
+        self.inbox_focus.note_order(card_order);
     }
 
     /// Picks the inbox successor row after `gone` (sessions on `server`) left the list
