@@ -2,7 +2,7 @@ import http from "node:http"
 import { createHash } from "node:crypto"
 
 const raw = ["Jean Dupont", "jean.dupont@example.test", "+33 6 12 34 56 78"]
-const state = { requests: 0, rawCanaries: 0, pseudonymTokens: 0, protocols: {}, authBearer: 0, accountId: 0, gatewayToken: 0, pseudonymizedRequests: 0, contextAliasPreserved: 0, toolCalls: 0, toolResults: 0, claudeToolCalls: 0, claudeToolResults: 0, hostVisibility: { responses: null, messages: null } }
+const state = { requests: 0, rawCanaries: 0, pseudonymTokens: 0, protocols: {}, authBearer: 0, accountId: 0, gatewayToken: 0, pseudonymizedRequests: 0, continuationAliasObserved: 0, toolCalls: 0, toolResults: 0, claudeToolCalls: 0, claudeToolResults: 0, hostVisibility: { responses: null, messages: null } }
 const sendEvent = (res, event, data) => res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`)
 
 function streamResponse(path, res, answer = "OK") {
@@ -104,7 +104,7 @@ http.createServer(async (req, res) => {
   const fingerprint = (alias) => createHash("sha256").update(alias).digest("hex")
   const continuationTurn = protocol === "responses" && body.includes("Continue using the same pseudonym for that person.")
   if (protocol === "responses" && !continuationTurn && !state.firstAliasHash && aliases[0]) state.firstAliasHash = fingerprint(aliases[0])
-  if (continuationTurn && state.firstAliasHash && aliases.some((alias) => fingerprint(alias) === state.firstAliasHash)) state.contextAliasPreserved++
+  if (continuationTurn && state.firstAliasHash && aliases.some((alias) => fingerprint(alias) === state.firstAliasHash)) state.continuationAliasObserved++
   if (raw.some((item) => body.includes(item))) return res.writeHead(403).end("raw canary received")
   if (protocol === "responses" && state.toolCalls === 0 && body.includes("TOOL_RESULT_PROBE")) {
     state.toolCalls++

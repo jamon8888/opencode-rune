@@ -1,5 +1,5 @@
-<!-- codemap:fingerprint:a16bd49007ef099df8e9ebc3ccc53382781d772c909e9d45f3c2330ee635eaee -->
-# Code map — integration
+<!-- codemap:fingerprint:2b0eca91fd75c6dd1090eef7a56fdde543c23c94da28e4454da1e310d1a09a8a -->
+# Code map — ps21-egress-gate
 
 > **Generated file.** Rebuilt from the working tree and the basemind index by
 > `codemap.sh generate`. Do not edit by hand. The Orca automation
@@ -16,8 +16,8 @@
 
 ## Repository at a glance
 
-- **Files:** 1807 · **Lines:** 526156 · **Bytes:** 21765545
-- **Working tree:** 2 non-clean path(s)
+- **Files:** 1828 · **Lines:** 527526 · **Bytes:** 21842165
+- **Working tree:** 3 non-clean path(s)
 - **HTTP routes:** 0 across 0 files ()
 
 ### Languages
@@ -25,9 +25,9 @@
 | Language | Files | Lines | Bytes |
 |---|---:|---:|---:|
 | rust | 1596 | 467778 | 19448483 |
-| javascript | 110 | 34294 | 1290496 |
+| javascript | 120 | 35020 | 1326615 |
 | typescript | 16 | 13597 | 560997 |
-| bash | 56 | 6125 | 272396 |
+| bash | 67 | 6769 | 312897 |
 | powershell | 15 | 1996 | 93433 |
 | python | 9 | 1840 | 79634 |
 | wgsl | 3 | 343 | 12829 |
@@ -44,6 +44,7 @@
 | `plugins` | 83 | 38488 | javascript |
 | `scripts` | 38 | 6622 | javascript |
 | `.github` | 22 | 4018 | bash |
+| `prototypes` | 21 | 1370 | javascript |
 | `perf` | 6 | 750 | typescript |
 | `docs` | 1 | 717 | javascript |
 
@@ -103,7 +104,7 @@
 | Language | File case | Symbol cases |
 |---|---|---|
 | rust | snake_case (100%) | const=SCREAMING_SNAKE_CASE, enum=PascalCase, function=snake_case, impl=PascalCase, module=snake_case, struct=PascalCase, trait=PascalCase, type=PascalCase |
-| javascript | kebab-case (90%) | const=SCREAMING_SNAKE_CASE, function=camelCase |
+| javascript | kebab-case (92%) | const=SCREAMING_SNAKE_CASE, function=camelCase |
 | bash | kebab-case (100%) |  |
 | typescript | kebab-case (100%) | const=SCREAMING_SNAKE_CASE, field=camelCase, function=camelCase, interface=PascalCase, method=PascalCase, type=PascalCase |
 | powershell | kebab-case (100%) |  |
@@ -112,13 +113,13 @@
 
 ### Recent commits (top 10)
 
-- `17d0293f6eb0` chore: configure agent workflow and chart Privacy Shield
-- `8bb31a90044e` Remove temporary Actions dispatch probe
-- `9c142529eaad` Limit upstream sync to schedule and manual runs
-- `c3d395f31026` Fix invalid YAML in upstream sync workflow
-- `9f24e8982805` Diagnose GitHub Actions workflow registration
-- `2a2a766eaba3` Fix workflow event parsing on GitHub
-- `f7c2ce919397` Enable upstream sync workflow triggers
-- `c61348d4d113` ci: automate upstream development and release sync
-- `4f0bb5d125bb` fix(settings): flag worktree deletion as unchecked when project checkout is gone (#2305)
-- `558d7b756b5a` perf(pgo): re-key Windows and Apple silicon profiles for Rune 6f0df42b (#2303)
+- `54e47a2b5b80` fix: harden synthetic privacy egress probes
+- `d3755b706ab7` fix: make host env sentinel self-contained
+- `73deaea4d8bc` probe host files env sockets and pid isolation
+- `4162e5f73922` probe Codex and Claude source confinement
+- `eeb12b56883c` probe Claude tool result egress cycle
+- `db858c96fa4f` probe Codex tool result egress cycle
+- `d9fb9d63f773` probe Claude Code through Hacienda relay
+- `e8d396ee4bea` probe redaction of Codex tool results
+- `fb683fdce7f2` probe Codex image egress fail-closed
+- `13af7fb287e0` probe Codex alias continuity across resumed turns
