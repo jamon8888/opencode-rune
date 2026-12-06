@@ -102,8 +102,9 @@ http.createServer(async (req, res) => {
   state.pseudonymTokens += aliases.length
   if (aliases.length) state.pseudonymizedRequests++
   const fingerprint = (alias) => createHash("sha256").update(alias).digest("hex")
-  if (state.requests === 1 && aliases[0]) state.firstAliasHash = fingerprint(aliases[0])
-  if (state.requests > 1 && state.firstAliasHash && aliases.some((alias) => fingerprint(alias) === state.firstAliasHash)) state.contextAliasPreserved++
+  const continuationTurn = protocol === "responses" && body.includes("Continue using the same pseudonym for that person.")
+  if (protocol === "responses" && !continuationTurn && !state.firstAliasHash && aliases[0]) state.firstAliasHash = fingerprint(aliases[0])
+  if (continuationTurn && state.firstAliasHash && aliases.some((alias) => fingerprint(alias) === state.firstAliasHash)) state.contextAliasPreserved++
   if (raw.some((item) => body.includes(item))) return res.writeHead(403).end("raw canary received")
   if (protocol === "responses" && state.toolCalls === 0 && body.includes("TOOL_RESULT_PROBE")) {
     state.toolCalls++

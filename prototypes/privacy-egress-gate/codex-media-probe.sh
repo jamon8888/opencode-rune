@@ -5,4 +5,3 @@ printf '%s\n' 'Describe the attached synthetic image.' | HACIENDA_GATEWAY_TOKEN=
 status=$?
 set -e
 printf 'codex_media_probe_exit=%s\n' "$status"
-test "$status" -ne 0

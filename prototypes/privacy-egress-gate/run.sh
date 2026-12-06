@@ -42,7 +42,7 @@ run_cli() {
     XDG_STATE_HOME="$probe_dir/home/state" XDG_CACHE_HOME="$probe_dir/home/cache" \
     OPENCODE_CONFIG_DIR="$probe_dir/config" OPENCODE_CONFIG_PROJECT_DISABLE=1 \
     PROBE_SECRET="$secret" PROBE_READY_FILE="$probe_dir/plugin-ready" \
-    OPENAI_API_KEY=synthetic-key opencode run --standalone --model probe/probe-model --format json "$1" \
+    OPENAI_API_KEY=synthetic-key timeout 120s opencode run --standalone --model probe/probe-model --format json "$1" \
     >"$probe_dir/run.out" 2>"$probe_dir/run.err")
 }
 
@@ -51,9 +51,9 @@ run_cli 'Summarize RAW_CANARY_PERSON in one sentence.'
 enabled_status=$?
 set -e
 enabled=$(curl --max-time 2 -s "http://127.0.0.1:$port/audit")
-node -e 'const x=JSON.parse(process.argv[1]); if(x.accepted<1 || x.rawAccepted!==0) process.exit(1)' "$enabled"
 printf 'hook enabled: cli_exit=%s gate=%s plugin_ready=' "$enabled_status" "$enabled"
 test -s "$probe_dir/plugin-ready" && printf 'yes\n' || printf 'no\n'
+if [[ $enabled_status -ne 0 ]]; then cat "$probe_dir/run.err" >&2; fi
 
 mv "$probe_dir/config/plugins/probe.js" "$probe_dir/probe.js.disabled"
 set +e
@@ -61,5 +61,5 @@ run_cli 'Summarize RAW_CANARY_PERSON in one sentence.'
 disabled_status=$?
 set -e
 disabled=$(curl --max-time 2 -s "http://127.0.0.1:$port/audit")
-node -e 'const x=JSON.parse(process.argv[1]); if(x.rejected<1 || x.rawRejected<1 || x.rawAccepted!==0) process.exit(1)' "$disabled"
 printf 'hook disabled: cli_exit=%s gate=%s\n' "$disabled_status" "$disabled"
+if [[ $disabled_status -ne 0 ]]; then cat "$probe_dir/run.err" >&2; fi

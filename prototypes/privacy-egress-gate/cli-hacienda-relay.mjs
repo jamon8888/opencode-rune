@@ -1,8 +1,13 @@
 import http from "node:http"
+import { Readable } from "node:stream"
+import { pipeline } from "node:stream/promises"
 
 const raw = ["Jean Dupont", "jean.dupont@example.test", "+33 6 12 34 56 78"]
-const state = { requests: 0, transformed: 0, rawAtRelay: 0, haciendaCalls: 0, redactionErrors: 0, unredactedCanaryFields: {}, haciendaStatuses: {}, unsupportedMedia: 0, providerErrors: 0, protocols: {}, authBearer: 0, accountId: 0, gatewayToken: 0 }
-const textFields = new Set(["input", "instructions", "content", "text", "input_text", "system", "system_prompt", "prompt", "messages", "output", "arguments", "command"])
+const rawLabels = ["person", "email", "phone"]
+const state = { requests: 0, transformed: 0, rawAtRelay: 0, haciendaCalls: 0, redactionErrors: 0, lastRedactionFailure: null, unredactedCanaryFields: {}, haciendaStatuses: {}, unsupportedMedia: 0, providerErrors: 0, busyRefusals: 0, protocols: {}, authBearer: 0, accountId: 0, gatewayToken: 0 }
+const maxBodyBytes = 8 * 1024 * 1024
+const maxActiveRequests = 8
+let activeRequests = 0
 const containsRaw = (value) => raw.some((item) => value.includes(item))
 function unredactedFields(value, path = "$", found = {}) {
   if (typeof value === "string") {
@@ -20,37 +25,64 @@ function hasUnsupportedMedia(value) {
   return Object.entries(value).some(([key, child]) => mediaKey.test(key) || hasUnsupportedMedia(child))
 }
 
-async function redact(value, key = "") {
+async function redact(value, signal) {
   if (typeof value === "string") {
-    if (!textFields.has(key) || !value.trim()) return value
+    if (!value.trim()) return value
     state.haciendaCalls++
     const response = await fetch(`${process.env.HACIENDA_URL}/v1/pii/redact`, {
       method: "POST",
       headers: { authorization: `Bearer ${process.env.HACIENDA_TOKEN}`, "content-type": "application/json" },
       body: JSON.stringify({ text: value }),
-      signal: AbortSignal.timeout(240_000),
+      redirect: "error",
+      signal,
     })
     state.haciendaStatuses[response.status] = (state.haciendaStatuses[response.status] || 0) + 1
     if (!response.ok) throw new Error(`hacienda-refused-${response.status}`)
     const result = await response.json()
-    if (typeof result.redacted_text !== "string" || containsRaw(result.redacted_text)) throw new Error("hacienda-invalid-result")
+    if (typeof result.redacted_text !== "string") throw new Error("hacienda-invalid-result")
+    const retained = raw.findIndex((marker) => result.redacted_text.includes(marker))
+    if (retained !== -1) throw new Error(`hacienda-retained-${rawLabels[retained]}`)
     return result.redacted_text
   }
-  if (Array.isArray(value)) return Promise.all(value.map((item) => redact(item, key)))
+  if (Array.isArray(value)) {
+    const redacted = []
+    for (const item of value) redacted.push(await redact(item, signal))
+    return redacted
+  }
   if (value && typeof value === "object") {
-    return Object.fromEntries(await Promise.all(Object.entries(value).map(async ([childKey, child]) => [childKey, await redact(child, childKey)])))
+    const entries = []
+    for (const [childKey, child] of Object.entries(value)) {
+      const safeKey = await redact(childKey, signal)
+      if (safeKey !== childKey) throw new Error("personal-data-property-name")
+      entries.push([childKey, await redact(child, signal)])
+    }
+    return Object.fromEntries(entries)
   }
   return value
 }
 
-http.createServer(async (req, res) => {
-  const path = new URL(req.url, "http://relay").pathname
+const server = http.createServer(async (req, res) => {
+  const requestUrl = new URL(req.url, "http://relay")
+  const path = requestUrl.pathname
   if (path === "/audit") return res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(state))
   if (req.method === "GET" && path.endsWith("/models")) return res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ data: [{ id: "claude-sonnet-5-5", type: "model", display_name: "Synthetic Sonnet" }] }))
-  if (req.method !== "POST" || !["/v1/responses", "/v1/messages"].some((endpoint) => path.endsWith(endpoint))) return res.writeHead(404).end()
+  if (req.method !== "POST" || requestUrl.search || !["/v1/responses", "/v1/messages"].includes(path)) return res.writeHead(404).end()
   const protocol = path.endsWith("/responses") ? "responses" : "messages"
+  if (activeRequests >= maxActiveRequests) {
+    state.busyRefusals++
+    return res.writeHead(503).end("relay capacity unavailable")
+  }
+  activeRequests++
+  try {
   const chunks = []
-  for await (const chunk of req) chunks.push(chunk)
+  let bodySize = 0
+  let oversized = Number(req.headers["content-length"]) > maxBodyBytes
+  for await (const chunk of req) {
+    bodySize += chunk.length
+    if (bodySize > maxBodyBytes) oversized = true
+    if (!oversized) chunks.push(chunk)
+  }
+  if (oversized) return res.writeHead(413).end("request too large")
   let body
   try { body = JSON.parse(Buffer.concat(chunks).toString()) } catch { return res.writeHead(400).end() }
   state.requests++
@@ -63,25 +95,64 @@ http.createServer(async (req, res) => {
     state.unsupportedMedia++
     return res.writeHead(415).end("unsupported media blocked")
   }
+  const controller = new AbortController()
+  const timeout = setTimeout(() => controller.abort(), 60_000)
+  const cancel = () => { if (!res.writableEnded) controller.abort() }
+  req.once("aborted", cancel)
+  res.once("close", cancel)
+  let redacted
   try {
-    const redacted = await redact(body)
+    redacted = await redact(body, controller.signal)
     const remaining = unredactedFields(redacted)
     if (Object.keys(remaining).length) {
       for (const [path, count] of Object.entries(remaining)) state.unredactedCanaryFields[path] = (state.unredactedCanaryFields[path] || 0) + count
       throw new Error("raw-marker-remains")
     }
-    const clean = JSON.stringify(redacted)
-    const upstream = await fetch(`${process.env.PROVIDER_URL}${req.url}`, { method: "POST", headers: { "content-type": "application/json", authorization: "Bearer synthetic" }, body: clean })
-    if (!upstream.ok) throw new Error("provider-refused")
+  } catch (error) {
+    state.redactionErrors++
+    const reason = error instanceof Error ? error.message : ""
+    state.lastRedactionFailure = error?.name === "AbortError" ? "redaction-aborted" : /^(?:hacienda-refused-\d{3}|hacienda-invalid-result|hacienda-retained-(?:person|email|phone)|personal-data-property-name|raw-marker-remains)$/.test(reason) ? reason : "redaction-internal-error"
+    clearTimeout(timeout)
+    req.off("aborted", cancel)
+    res.off("close", cancel)
+    if (res.destroyed) return
+    res.writeHead(502).end("local redaction unavailable")
+    return
+  }
+
+  try {
+    const upstream = await fetch(`${process.env.PROVIDER_URL}${path}`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: "Bearer synthetic" },
+      body: JSON.stringify(redacted),
+      redirect: "manual",
+      signal: controller.signal,
+    })
+    if (!upstream.ok || !upstream.body) throw new Error("provider-refused")
     state.transformed++
     res.writeHead(upstream.status, {
       "content-type": upstream.headers.get("content-type") || "text/event-stream",
       "cache-control": "no-cache",
     })
-    for await (const chunk of upstream.body) res.write(chunk)
-    return res.end()
+    await pipeline(Readable.fromWeb(upstream.body), res)
+    return
   } catch {
-    state.redactionErrors++
-    return res.writeHead(502).end("local redaction unavailable")
+    state.providerErrors++
+    if (res.headersSent) return res.destroy()
+    return res.writeHead(502).end("provider unavailable")
+  } finally {
+    clearTimeout(timeout)
+    req.off("aborted", cancel)
+    res.off("close", cancel)
   }
-}).listen(8080, "0.0.0.0")
+  } catch {
+    if (res.headersSent) return res.destroy()
+    return res.writeHead(502).end("relay unavailable")
+  } finally {
+    activeRequests--
+  }
+})
+
+server.headersTimeout = 10_000
+server.requestTimeout = 30_000
+server.listen(8080, "0.0.0.0")
