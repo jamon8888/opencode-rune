@@ -1,4 +1,4 @@
-<!-- codemap:fingerprint:62f4522611ad74f03eae57185bfeec6285117ac3b51396066c39ca3eb24f53aa -->
+<!-- codemap:fingerprint:daa015073efb44d7bb05a31505b08c0d2852426eec44b1f0eb2b54c1ec712b69 -->
 # Code map — ps5-auth-route
 
 > **Generated file.** Rebuilt from the working tree and the basemind index by
@@ -17,7 +17,7 @@
 ## Repository at a glance
 
 - **Files:** 1810 · **Lines:** 526410 · **Bytes:** 21778746
-- **Working tree:** 0 non-clean path(s)
+- **Working tree:** 2 non-clean path(s)
 - **HTTP routes:** 0 across 0 files ()
 
 ### Languages
@@ -113,6 +113,7 @@
 
 ### Recent commits (top 10)
 
+- `3c6ad3e9b982` docs: record Anthropic gateway policy limits
 - `3645c1c22434` docs: resolve PS-5 Claude auth route feasibility
 - `8093ac4d735c` docs: record headless Codex OAuth blocker
 - `974d711bf22e` docs: record PS-6 fail-closed replay
@@ -122,4 +123,3 @@
 - `004175b0ad48` docs: refresh code map
 - `9f0b742526e6` docs: record detector false-negative blocker
 - `3d4c449dd8ae` docs: record host boundary probe
-- `0a591b12c405` docs: refresh code map
