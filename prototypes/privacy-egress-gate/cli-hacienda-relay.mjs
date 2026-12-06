@@ -1,6 +1,7 @@
 import http from "node:http"
 import { Readable } from "node:stream"
 import { pipeline } from "node:stream/promises"
+import { randomUUID } from "node:crypto"
 
 const raw = ["Jean Dupont", "jean.dupont@example.test", "+33 6 12 34 56 78"]
 const rawLabels = ["person", "email", "phone"]
@@ -26,13 +27,39 @@ function hasUnsupportedMedia(value) {
 }
 
 async function redact(value, signal) {
-  if (typeof value === "string") {
-    if (!value.trim()) return value
+  const strings = []
+  const collect = (item) => {
+    if (typeof item === "string") strings.push(item)
+    else if (Array.isArray(item)) item.forEach(collect)
+    else if (item && typeof item === "object") Object.entries(item).forEach(([key, child]) => { strings.push(key); collect(child) })
+  }
+  collect(value)
+
+  const redacted = [...strings]
+  const batchChars = 1_200
+  for (let start = 0; start < strings.length;) {
+    if (!strings[start].trim()) { start++; continue }
+    let end = start
+    let chars = 0
+    let words = 0
+    while (end < strings.length && strings[end].trim()) {
+      const nextWords = strings[end].trim().split(/\s+/).length
+      if (end > start && (end - start >= 16 || chars + strings[end].length > batchChars || words + nextWords > 80)) break
+      chars += strings[end].length
+      words += nextWords
+      end++
+    }
+    const id = randomUUID()
+    const separator = (index) => `\n__HACIENDA_${id}_${index}__\n`
+    const text = strings.slice(start, end).map((part, index) => {
+      if (part.includes(`__HACIENDA_${id}_`)) throw new Error("redaction-separator-collision")
+      return `${separator(index)}${part}`
+    }).join("") + separator(end - start)
     state.haciendaCalls++
     const response = await fetch(`${process.env.HACIENDA_URL}/v1/pii/redact`, {
       method: "POST",
       headers: { authorization: `Bearer ${process.env.HACIENDA_TOKEN}`, "content-type": "application/json" },
-      body: JSON.stringify({ text: value }),
+      body: JSON.stringify({ text }),
       redirect: "error",
       signal,
     })
@@ -42,23 +69,37 @@ async function redact(value, signal) {
     if (typeof result.redacted_text !== "string") throw new Error("hacienda-invalid-result")
     const retained = raw.findIndex((marker) => result.redacted_text.includes(marker))
     if (retained !== -1) throw new Error(`hacienda-retained-${rawLabels[retained]}`)
-    return result.redacted_text
-  }
-  if (Array.isArray(value)) {
-    const redacted = []
-    for (const item of value) redacted.push(await redact(item, signal))
-    return redacted
-  }
-  if (value && typeof value === "object") {
-    const entries = []
-    for (const [childKey, child] of Object.entries(value)) {
-      const safeKey = await redact(childKey, signal)
-      if (safeKey !== childKey) throw new Error("personal-data-property-name")
-      entries.push([childKey, await redact(child, signal)])
+    let cursor = 0
+    for (let index = 0; index < end - start; index++) {
+      const marker = separator(index)
+      if (!result.redacted_text.startsWith(marker, cursor)) throw new Error("hacienda-redaction-boundary-changed")
+      cursor += marker.length
+      const next = result.redacted_text.indexOf(separator(index + 1), cursor)
+      if (next < cursor) throw new Error("hacienda-redaction-boundary-changed")
+      redacted[start + index] = result.redacted_text.slice(cursor, next)
+      cursor = next
     }
-    return Object.fromEntries(entries)
+    const finalMarker = separator(end - start)
+    if (!result.redacted_text.startsWith(finalMarker, cursor) || cursor + finalMarker.length !== result.redacted_text.length) throw new Error("hacienda-redaction-boundary-changed")
+    start = end
   }
-  return value
+
+  let index = 0
+  const rebuild = (item) => {
+    if (typeof item === "string") return redacted[index++]
+    if (Array.isArray(item)) return item.map(rebuild)
+    if (item && typeof item === "object") {
+      const result = Object.create(null)
+      for (const [key, child] of Object.entries(item)) {
+        const safeKey = redacted[index++]
+        if (safeKey !== key) throw new Error("personal-data-property-name")
+        result[key] = rebuild(child)
+      }
+      return result
+    }
+    return item
+  }
+  return rebuild(value)
 }
 
 const server = http.createServer(async (req, res) => {
