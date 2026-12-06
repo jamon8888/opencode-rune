@@ -1,4 +1,4 @@
-<!-- codemap:fingerprint:daa015073efb44d7bb05a31505b08c0d2852426eec44b1f0eb2b54c1ec712b69 -->
+<!-- codemap:fingerprint:891d6357790c3af8f08050c1a70c32a4abf7fa700a6ab6a8f7ebb31b6cdec3d0 -->
 # Code map — ps5-auth-route
 
 > **Generated file.** Rebuilt from the working tree and the basemind index by
@@ -17,7 +17,7 @@
 ## Repository at a glance
 
 - **Files:** 1810 · **Lines:** 526410 · **Bytes:** 21778746
-- **Working tree:** 2 non-clean path(s)
+- **Working tree:** 0 non-clean path(s)
 - **HTTP routes:** 0 across 0 files ()
 
 ### Languages
@@ -113,6 +113,7 @@
 
 ### Recent commits (top 10)
 
+- `1e8405424792` docs: qualify Claude gateway credential precedence
 - `3c6ad3e9b982` docs: record Anthropic gateway policy limits
 - `3645c1c22434` docs: resolve PS-5 Claude auth route feasibility
 - `8093ac4d735c` docs: record headless Codex OAuth blocker
@@ -122,4 +123,3 @@
 - `f1ff70117bb8` docs: track Hacienda spreadsheet advisory
 - `004175b0ad48` docs: refresh code map
 - `9f0b742526e6` docs: record detector false-negative blocker
-- `3d4c449dd8ae` docs: record host boundary probe
