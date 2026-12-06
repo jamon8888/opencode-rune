@@ -18,7 +18,11 @@ impl App {
             let _ = self.pinned_local_root(&dir);
         }
         if self.opening.as_ref().is_some_and(|o| o.id == id) { return; }
-        let held = self.pages.has_pool() && self.route != Route::here(id.to_owned()) && !self.queue.starts.has(id);
+        // A warm transcript is already readable. An evicted thumbnail must not hold the
+        // previous tab on screen while its pixels decode again. Like Desktop's
+        // `session/timeline/sync-machine.ts`, only the initial sync needs a loading state.
+        let held = self.pages.has_pool() && !self.transcripts.contains_key(id)
+            && self.route != Route::here(id.to_owned()) && !self.queue.starts.has(id);
         if self.route != Route::here(id.to_owned()) { crate::telemetry::open_begin(id, held); }
         if held {
             self.begin_open(id, tx);
@@ -79,7 +83,9 @@ impl App {
         self.close_message_menu();
         self.close_fork_dialog(false);
         crate::subagents::shells::set_open(self, false);
-        *self.kernel.slots.get_mut(&crate::todos::TODO_OPEN) = false;
+        if *self.kernel.slots.untracked(&crate::todos::TODO_OPEN) {
+            *self.kernel.slots.get_mut(&crate::todos::TODO_OPEN) = false;
+        }
         if self.route != Route::here(id.to_owned()) {
             // Read scrolled up, it comes back where it was read; otherwise on its end.
             self.timeline_fx.ends.reopen(id);
@@ -104,8 +110,12 @@ impl App {
             self.composer.focused = false;
         } else if root == id && self.fixture_run.stage.is_none() && !self.dock_shown() {
             self.search.focused = false;
-            self.kernel.slots.get_mut(&crate::find::FIND).input.focused = false;
-            self.kernel.slots.get_mut(&crate::panels::SIDE).focus.blur();
+            if self.kernel.slots.untracked(&crate::find::FIND).input.focused {
+                self.kernel.slots.get_mut(&crate::find::FIND).input.focused = false;
+            }
+            if self.kernel.slots.untracked(&crate::panels::SIDE).focus.is_focused() {
+                self.kernel.slots.get_mut(&crate::panels::SIDE).focus.blur();
+            }
             crate::plugin_host::blur_fields(self);
             self.composer.focused = true;
             tx.focus("prompt", tx.focus_visible());

@@ -83,6 +83,7 @@ pub fn options(half: Rc<Half>) -> ScriptOptions {
     let log_half = half.clone();
     let around_half = half.clone();
     let mut options = ScriptOptions::new()
+        .with_ui(kind == Kind::Window)
         .strict_props(strict_props)
         .palette(Rc::new(palette))
         .shadows(Rc::new(shadows))
@@ -97,8 +98,10 @@ pub fn options(half: Rc<Half>) -> ScriptOptions {
             }
             console::push(&log_half.id, level, line)
         });
-    for node in ui::nodes::all() {
-        options = options.node(node);
+    if kind == Kind::Window {
+        for node in ui::nodes::all() {
+            options = options.node(node);
+        }
     }
     options
 }
@@ -133,6 +136,9 @@ fn start(ctx: &mut HostCtx<'_>, module: Val, vm: u64, kind: Kind) -> JsResult<()
     let fire = JsFn::pin(ctx, fire_val)
         .ok_or_else(|| JsError::runtime("failed to pin signal fire helper"))?;
     vmx.half.fire.borrow_mut().insert(vm, fire);
+    let async_count = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+    vmx.half.in_flight_async.borrow_mut().insert(vm, async_count.clone());
+    opencode_plugin_runtime::js::install_async_tracker(ctx, async_count)?;
     *vmx.half.made.borrow_mut() = Some((vm, Contribs::default()));
     vmx.half.editors_made.set(0);
     let plugin_ctx = bridge::ctx::build(ctx, &vmx, &vmx.hot)?;

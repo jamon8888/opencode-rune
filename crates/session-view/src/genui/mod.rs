@@ -61,6 +61,19 @@ fn may_open_ui(line: &str) -> bool {
     n >= 3 && "ui".starts_with(t[n..].trim_end())
 }
 
+/// Whether `body` contains a ```` ```ui ```` / `~~~ui` outline or (while `streaming`) ends on an
+/// incomplete line that may yet open one.
+pub fn may_have_ui(body: &str, streaming: bool) -> bool {
+    if body.contains("```ui") || body.contains("~~~ui") {
+        return true;
+    }
+    if streaming && !body.ends_with('\n') {
+        let tail_at = body.rfind('\n').map_or(0, |i| i + 1);
+        return may_open_ui(&body[tail_at..]);
+    }
+    false
+}
+
 /// Cuts `body` into Markdown runs and outlines, or None when it has no outline (nor the start
 /// of one held back while streaming), so it draws as it always has.
 pub fn split(body: &str, streaming: bool) -> Option<Vec<Seg>> {
@@ -146,11 +159,16 @@ pub(crate) fn hits_in(hits: Hits<'_>, r: &Range<usize>) -> Vec<(usize, Vec<Range
 /// files (`TimelineHost::code_links`).
 #[allow(clippy::too_many_arguments)]
 pub fn reply<S: TimelineHost>(s: &S, p: &Pal, row_key: &str, src: &str, fade: f32, streaming: bool, hits: Hits<'_>, chips: &[(String, String)], links: Option<std::rc::Rc<std::collections::HashSet<String>>>) -> Option<El> {
+    // Reject replies without a real `ui` outline before querying `code_block_lang("ui")`, which
+    // wakes dormant `rune-ui` via `want_now` on the host (matches `timeline/row_build.rs:107`).
+    if !may_have_ui(src, streaming) {
+        return None;
+    }
+    let segs = split(src, streaming)?;
     // Outlines draw as parts only while a plugin renders `ui` blocks (Rune UI); else as code.
     if !s.code_block_lang("ui") {
         return None;
     }
-    let segs = split(src, streaming)?;
     let width = width(s);
     let mut root: Option<El> = None;
     let mut below = 0.0f32;
@@ -221,7 +239,7 @@ fn md_edges(src: &str) -> (f32, f32) {
         Some(Block::Code(_) | Block::Diff(_) | Block::Mermaid(_)) => (12.0, 24.0),
         Some(Block::List { .. }) => (8.0, 12.0),
         Some(Block::Quote(_)) => (16.0, 16.0),
-        Some(Block::Rule) => (32.0, 32.0),
+        Some(Block::Rule) => (20.0, 20.0),
         Some(Block::Table(_)) => (12.0, 16.0),
         Some(Block::Image { .. }) => (24.0, 24.0),
         Some(Block::Para(_)) | None => (0.0, 12.0),
@@ -233,8 +251,11 @@ fn md_edges(src: &str) -> (f32, f32) {
 /// The width an outline lays out in: the timeline's content column, narrower in a narrow window.
 /// Layout rects are in the zoomed shell's points already.
 pub fn width<S: TimelineHost>(s: &S) -> f32 {
-    let Some(id) = s.active_session_id() else { return crate::style::content_w() };
-    rune::memo::layout_with(&format!("scroll-{id}"), |r| (r[2] - crate::style::sides()).clamp(0.0, crate::style::content_w())).unwrap_or(crate::style::content_w())
+    let max_w = crate::style::content_w();
+    let Some(id) = s.active_session_id() else { return max_w };
+    rune::memo::layout_with(&format!("scroll-{id}"), |r| r[2])
+        .or_else(|| s.timeline_frame().and_then(|k| rune::memo::layout_with(k, |r| r[2])))
+        .map_or(max_w, |w| (w - crate::style::sides()).clamp(0.0, max_w))
 }
 
 /// Parts in the timeline's colours: status tones from the theme's diff and state colours, frames

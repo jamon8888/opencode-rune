@@ -128,16 +128,18 @@ pub fn surface(s: &App, p: &Pal, tab_id: u64, scale: f32) -> Option<El> {
                     |app: &mut App| &mut app.workspace_panes.browser.host,
                 )
                 .map(|surface| {
+                    // The clip goes on a child: on the card it would clip the card's own shadow too.
+                    // `border_layout` keeps the child from painting over the 1 pt border.
                     let card = el()
                         .key("browser-ext-popup-card")
                         .pin(Some(4.0), Some(8.0), None, None)
                         .radius(8.0)
                         .fill(p.bg_base)
                         .border(1.0, p.border)
+                        .border_layout()
                         .elevate(p.overlay)
-                        .clip_rounded(8.0)
                         .on_press(|_: &mut App| {})
-                        .child(surface);
+                        .child(col().clip_rounded((8.0 - session_view::scroller::border_width(1.0)).max(0.0)).child(surface));
                     el().key("browser-ext-popup-backdrop")
                         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
                         .on_press(|app: &mut App| {
@@ -154,10 +156,10 @@ pub fn surface(s: &App, p: &Pal, tab_id: u64, scale: f32) -> Option<El> {
                 .min_h(0.0)
                 .w_full()
                 .on_layout_tx(|app: &mut App, [_, _, w, h], tx| {
-                    app.workspace_panes.browser.overlay.set_pane_size(w, h);
-                    app.workspace_panes.browser.host.set_pane_size(w, h);
-                    if matches!(app.workspace_panes.browser.overlay.state, super::comment::Overlay::Idle)
-                        && app.workspace_panes.browser.host.popup_tab_id().is_none()
+                    set_browser_pane_size(app, w, h);
+                    let browser = rune::Tracked::untracked(&app.workspace_panes.browser);
+                    if matches!(browser.overlay.state, super::comment::Overlay::Idle)
+                        && browser.host.popup_tab_id().is_none()
                     {
                         tx.live_only();
                     }
@@ -176,6 +178,38 @@ pub fn surface(s: &App, p: &Pal, tab_id: u64, scale: f32) -> Option<El> {
                 .child(page_stack)
         }
     })
+}
+
+/// Updates `overlay` via `Tracked::untracked` (`Cell`) and skips `DerefMut` on `Tracked<BrowserPane>`
+/// when the finite positive pane size is unchanged for this `(Tracked::id, host_ptr)`.
+fn set_browser_pane_size(app: &mut App, w: f32, h: f32) {
+    const CAP: usize = 32;
+    thread_local! {
+        static LAST: std::cell::RefCell<Vec<((u64, usize), (u32, u32))>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let key = {
+        let b = rune::Tracked::untracked(&app.workspace_panes.browser);
+        b.overlay.set_pane_size(w, h);
+        if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+            return;
+        }
+        (u64::from(rune::Tracked::id(&app.workspace_panes.browser)), std::ptr::from_ref(&b.host) as usize)
+    };
+    let bits = (w.to_bits(), h.to_bits());
+    if LAST.with_borrow(|entries| entries.iter().any(|(k, v)| *k == key && *v == bits)) {
+        return;
+    }
+    app.workspace_panes.browser.host.set_pane_size(w, h);
+    LAST.with_borrow_mut(|entries| {
+        if let Some((_, v)) = entries.iter_mut().find(|(k, _)| *k == key) {
+            *v = bits;
+        } else {
+            if entries.len() >= CAP {
+                entries.remove(0);
+            }
+            entries.push((key, bits));
+        }
+    });
 }
 
 /// What failed, why, and what to do, in the app's language.

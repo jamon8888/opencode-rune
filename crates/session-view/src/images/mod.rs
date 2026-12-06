@@ -89,10 +89,12 @@ pub struct PreparedImage {
 }
 
 impl PreparedImage {
-    fn new(cache: &ImageCache, bytes: Arc<[u8]>, mime: &str, max_pt: f32, scale: f32) -> Self {
-        let size = dimensions(&bytes);
+    fn with_size(cache: &ImageCache, bytes: Arc<[u8]>, mime: &str, size: Option<[u32; 2]>, max_pt: f32, scale: f32) -> Self {
         let (image, max_px) = load_thumb(cache, bytes.clone(), mime, size, max_pt, scale);
         Self { bytes, image, size, max_px }
+    }
+    fn new(cache: &ImageCache, bytes: Arc<[u8]>, mime: &str, max_pt: f32, scale: f32) -> Self {
+        let size = dimensions(&bytes); Self::with_size(cache, bytes, mime, size, max_pt, scale)
     }
 
     pub fn handle(&self) -> Image {
@@ -127,7 +129,7 @@ pub fn prepare_images(messages: &[Message], cache: &ImageCache) -> Vec<PreparedI
             return;
         }
         weight += w;
-        prepared.push(PreparedImage::new(cache, f.bytes.clone(), &f.mime, THUMB_MAX_PT, scale));
+        prepared.push(PreparedImage::with_size(cache, f.bytes.clone(), &f.mime, size, THUMB_MAX_PT, scale));
     };
     for m in messages.iter().rev() {
         match m {
@@ -648,6 +650,7 @@ pub fn markdown_pictures<S: TimelineHost>(p: &Pal, md: rune_kit::Markdown, m: ma
                     .focus_default(&pal)
                     .cursor(rune::Cursor::ZoomIn)
                     .on_press_tx(move |s: &mut S, tx: &mut rune::Tx| {
+                        let strip = viewer::reply_strip(s, &id);
                         let md = &s.media_store().markdown;
                         let full = md.image_full(dir.as_deref(), &src).unwrap_or_else(|| fallback.clone());
                         let natural = md.natural_size(dir.as_deref(), &src);
@@ -659,7 +662,7 @@ pub fn markdown_pictures<S: TimelineHost>(p: &Pal, md: rune_kit::Markdown, m: ma
                                 resolution: viewer::Resolution::new(full, fallback.clone()),
                                 natural,
                                 dragged: dragged.clone(),
-                                strip: None,
+                                strip,
                             },
                             tx,
                         );
