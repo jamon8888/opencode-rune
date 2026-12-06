@@ -1,12 +1,14 @@
 # PS-5 Claude Code authentication route feasibility
 
-**Checked:** 2026-12-05. Claude Code documentation is rolling; no documentation release/version is published on these pages. The repository's synthetic compatibility probe used Claude Code 2.1.330, but no Claude Code binary or provider request was run for this research.
+**Checked:** 2026-12-06. Claude Code documentation is rolling; no documentation release/version is published on these pages. The repository's synthetic compatibility probe used Claude Code 2.1.330, but no Claude Code binary or provider request was run for this research.
 
 ## Answer
 
 **No documented Claude.ai subscription route lets Claude Code send requests through a body-inspecting Hacienda boundary without Hacienda receiving the subscription credential.** Anthropic documents `ANTHROPIC_BASE_URL` as a gateway route. With that set and no gateway credential variable, the saved claude.ai login remains active and subscription usage applies, but the gateway receives `Authorization` containing the login token and an `anthropic-beta` header containing the OAuth capability. Anthropic says both must be forwarded unchanged when the gateway authenticates to Anthropic with the user's claude.ai login. A Hacienda relay that handles the decrypted request body therefore also receives the subscription auth header and would have to relay it upstream for this route to work.
 
 Anthropic also documents a gateway credential path: a gateway key/token or `apiKeyHelper` takes the place of the subscription login on requests; the subscription login may remain saved locally but is not sent and its subscription limits do not apply. The gateway then uses its own provider credential, billed to that credential's owner. This separates subscription credentials from the relay, but it is not the user's Claude.ai subscription route.
+
+Anthropic's current legal/compliance guide adds a separate product restriction: unless mutually agreed otherwise, customers may not intermediate Claude usage on their end users' behalf; third-party developers may not offer Claude.ai login in their own applications, route Free/Pro/Max/Ultra credentials on users' behalf, or collect, store, or intermediate Claude.ai credentials or session tokens. It says end users may sign in to the unmodified CLI in a hosted product scenario, but that does not authorize a third-party content-mediation gateway. Treat subscription OAuth through Hacienda as unavailable unless Anthropic gives written mutual approval; this summarizes Anthropic's published policy and is not a legal determination about Rune's deployment.
 
 `HTTPS_PROXY`/`HTTP_PROXY` is a network proxy setting, not the documented content-mediation route. Anthropic documents it for proxy connectivity; its docs do not describe it as a body rewrite or PII-mediation API. TLS interception could expose request headers and bodies to a terminating proxy, but that is an implementation inference, not a documented Hacienda-safe auth mode.
 
@@ -28,13 +30,14 @@ The cloud routes can avoid Anthropic subscription credentials because they authe
 
 ## Technical result versus approval
 
-This is a technical finding about documented client configuration and request headers. Anthropic documents custom LLM gateway routing and its credential behavior, but that documentation is not a legal or contractual determination that a specific Hacienda deployment, account, interception, credential handling, or data class is permitted. This note makes no such inference. M0 supplier/firm approval remains required before any real account or matter data is used.
+The technical finding about client configuration and request headers is distinct from Anthropic's published product-policy restriction above. This note does not determine how that policy applies to a specific Rune deployment; absent written mutual agreement from Anthropic, do not use the Claude.ai subscription route through Hacienda. M0 supplier/firm approval remains required before any real account or matter data is used.
 
 ## Evidence and limits
 
-Official pages checked on 2026-12-05:
+Official pages checked on 2026-12-06:
 
 - [Claude Code authentication](https://code.claude.com/docs/en/authentication) — account types, credential precedence, subscription and Console sign-in.
+- [Legal and compliance](https://code.claude.com/docs/en/legal-and-compliance) — conditions for offering Claude Code in products and restrictions on third-party handling of Claude.ai login credentials.
 - [Other LLM gateways](https://code.claude.com/docs/en/llm-gateway) — subscription behavior when a custom gateway is configured; states that a base URL alone preserves subscription usage but forwards OAuth authorization and capability.
 - [Connect Claude Code to an LLM gateway](https://code.claude.com/docs/en/llm-gateway-connect) — endpoint configuration, credential/header mappings, and precedence.
 - [Gateway compatibility guide](https://code.claude.com/docs/en/llm-gateway-protocol) — endpoint paths and exact `Authorization`/`anthropic-beta` behavior for claude.ai login at a custom endpoint.
