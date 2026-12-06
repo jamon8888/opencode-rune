@@ -44,15 +44,16 @@ async function redact(value, signal) {
     let words = 0
     while (end < strings.length && strings[end].trim()) {
       const nextWords = strings[end].trim().split(/\s+/).length
-      if (end > start && (end - start >= 16 || chars + strings[end].length > batchChars || words + nextWords > 80)) break
+      if (end > start && (end - start >= 64 || chars + strings[end].length > batchChars || words + nextWords > 80)) break
       chars += strings[end].length
       words += nextWords
       end++
     }
-    const id = randomUUID()
-    const separator = (index) => `\n__HACIENDA_${id}_${index}__\n`
+    const id = randomUUID().replaceAll("-", "").slice(0, 12)
+    const separatorPrefix = `\n__RUNE_REDACTION_${id}_`
+    const separator = (index) => `${separatorPrefix}${index.toString(36)}__\n`
     const text = strings.slice(start, end).map((part, index) => {
-      if (part.includes(`__HACIENDA_${id}_`)) throw new Error("redaction-separator-collision")
+      if (part.includes(separatorPrefix)) throw new Error("redaction-separator-collision")
       return `${separator(index)}${part}`
     }).join("") + separator(end - start)
     state.haciendaCalls++
@@ -67,8 +68,6 @@ async function redact(value, signal) {
     if (!response.ok) throw new Error(`hacienda-refused-${response.status}`)
     const result = await response.json()
     if (typeof result.redacted_text !== "string") throw new Error("hacienda-invalid-result")
-    const retained = raw.findIndex((marker) => result.redacted_text.includes(marker))
-    if (retained !== -1) throw new Error(`hacienda-retained-${rawLabels[retained]}`)
     let cursor = 0
     for (let index = 0; index < end - start; index++) {
       const marker = separator(index)
@@ -76,7 +75,26 @@ async function redact(value, signal) {
       cursor += marker.length
       const next = result.redacted_text.indexOf(separator(index + 1), cursor)
       if (next < cursor) throw new Error("hacienda-redaction-boundary-changed")
-      redacted[start + index] = result.redacted_text.slice(cursor, next)
+      const segment = result.redacted_text.slice(cursor, next)
+      const retained = raw.findIndex((marker) => segment.includes(marker))
+      if (retained === -1) redacted[start + index] = segment
+      else {
+        state.haciendaCalls++
+        const retry = await fetch(`${process.env.HACIENDA_URL}/v1/pii/redact`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${process.env.HACIENDA_TOKEN}`, "content-type": "application/json" },
+          body: JSON.stringify({ text: strings[start + index] }),
+          redirect: "error",
+          signal,
+        })
+        state.haciendaStatuses[retry.status] = (state.haciendaStatuses[retry.status] || 0) + 1
+        if (!retry.ok) throw new Error(`hacienda-refused-${retry.status}`)
+        const retried = await retry.json()
+        if (typeof retried.redacted_text !== "string") throw new Error("hacienda-invalid-result")
+        const stillRetained = raw.findIndex((marker) => retried.redacted_text.includes(marker))
+        if (stillRetained !== -1) throw new Error(`hacienda-retained-${rawLabels[stillRetained]}`)
+        redacted[start + index] = retried.redacted_text
+      }
       cursor = next
     }
     const finalMarker = separator(end - start)
@@ -152,7 +170,7 @@ const server = http.createServer(async (req, res) => {
   } catch (error) {
     state.redactionErrors++
     const reason = error instanceof Error ? error.message : ""
-    state.lastRedactionFailure = error?.name === "AbortError" ? "redaction-aborted" : /^(?:hacienda-refused-\d{3}|hacienda-invalid-result|hacienda-retained-(?:person|email|phone)|personal-data-property-name|raw-marker-remains)$/.test(reason) ? reason : "redaction-internal-error"
+    state.lastRedactionFailure = error?.name === "AbortError" ? "redaction-aborted" : /^(?:hacienda-refused-\d{3}|hacienda-invalid-result|hacienda-retained-(?:person|email|phone)|hacienda-redaction-boundary-changed|redaction-separator-collision|personal-data-property-name|raw-marker-remains)$/.test(reason) ? reason : "redaction-internal-error"
     clearTimeout(timeout)
     req.off("aborted", cancel)
     res.off("close", cancel)
