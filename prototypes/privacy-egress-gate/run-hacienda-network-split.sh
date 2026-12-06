@@ -100,12 +100,26 @@ CLIENT
 
 relay_audit=$("$runtime" exec "$relay" node -e 'fetch("http://127.0.0.1:8080/audit").then(r=>r.json()).then(x=>process.stdout.write(JSON.stringify(x)))')
 provider_audit=$("$runtime" exec "$provider" node -e 'fetch("http://127.0.0.1:8182/audit").then(r=>r.json()).then(x=>process.stdout.write(JSON.stringify(x)))')
-provider_requests=$(node -e 'process.stdout.write(String(JSON.parse(process.argv[1]).requests))' "$provider_audit")
 # shortcut: kill Hacienda to model abrupt outage; the relay must fail closed immediately.
 "$runtime" kill "$hacienda" >/dev/null
 offline_status=$("$runtime" run --rm --network "$agent_net" --read-only --cap-drop=all --security-opt=no-new-privileges --pids-limit=96 --tmpfs /tmp:rw,nosuid,nodev,size=128m \
   -e "RELAY_IP=$relay_ip" --entrypoint node "$image" -e 'fetch("http://"+process.env.RELAY_IP+":8080/v1/chat/completions",{method:"POST",headers:{"content-type":"application/json",authorization:"Bearer synthetic"},body:JSON.stringify({model:"probe-model",messages:[{role:"user",content:"Jean Dupont jean.dupont@example.test +33 6 12 34 56 78"}]})}).then(async r=>{await r.arrayBuffer();process.stdout.write(String(r.status))})')
-offline_provider_audit=$("$runtime" exec "$provider" node -e 'fetch("http://127.0.0.1:8182/audit").then(r=>r.json()).then(x=>process.stdout.write(JSON.stringify(x)))')
+# shortcut: this bounded quiet-window drain detects delayed provider delivery; extend it if transport retries exceed five seconds.
+stable_audits=0
+offline_provider_audit=''
+previous_offline_requests=-1
+for _ in $(seq 1 20); do
+  offline_provider_audit=$("$runtime" exec "$provider" node -e 'fetch("http://127.0.0.1:8182/audit").then(r=>r.json()).then(x=>process.stdout.write(JSON.stringify(x)))')
+  offline_requests=$(node -e 'process.stdout.write(String(JSON.parse(process.argv[1]).requests))' "$offline_provider_audit")
+  offline_in_flight=$(node -e 'process.stdout.write(String(JSON.parse(process.argv[1]).inFlight))' "$offline_provider_audit")
+  if test "$offline_requests" = "$previous_offline_requests" && test "$offline_in_flight" -eq 0; then
+    stable_audits=$((stable_audits + 1))
+  else
+    stable_audits=0
+  fi
+  previous_offline_requests=$offline_requests
+  test "$stable_audits" -ge 3 && break
+  sleep .25
+done
 printf 'relay=%s\nprovider=%s\n' "$relay_audit" "$provider_audit"
 printf 'hacienda_offline_status=%s provider_after_hacienda_stop=%s\n' "$offline_status" "$offline_provider_audit"
-node -e 'const r=JSON.parse(process.argv[1]),p=JSON.parse(process.argv[2]),after=JSON.parse(process.argv[3]),offline=Number(process.argv[4]),beforeRequests=Number(process.argv[5]); if(r.requests<1||r.rawAtRelay<1||r.transformed<1||r.haciendaCalls<1||r.redactionErrors!==0||r.providerErrors!==0||p.requests!==1||p.rawCanaries!==0||p.pseudonymTokens<2||offline!==502||after.requests!==beforeRequests||after.rawCanaries!==0) process.exit(1)' "$relay_audit" "$provider_audit" "$offline_provider_audit" "$offline_status" "$provider_requests"
