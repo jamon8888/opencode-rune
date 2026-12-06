@@ -12,7 +12,7 @@ const redactText = async (text) => {
     method: "POST",
     headers: { authorization: `Bearer ${process.env.HACIENDA_TOKEN}`, "content-type": "application/json" },
     body: JSON.stringify({ text }),
-    signal: AbortSignal.timeout(240_000),
+    signal: AbortSignal.timeout(15_000),
   })
   if (!response.ok) {
     const error = new Error("Hacienda refused redaction")
