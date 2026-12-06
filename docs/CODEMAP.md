@@ -1,5 +1,5 @@
-<!-- codemap:fingerprint:1031e667ac1cef237dc6888eb647bda93d328102414654b84cc96451c3bcafc7 -->
-# Code map — integration
+<!-- codemap:fingerprint:d7eac47450fc6fd1bacf48531a47f08d424355319335eed18aea50f651a188b1 -->
+# Code map — ps5-auth-route
 
 > **Generated file.** Rebuilt from the working tree and the basemind index by
 > `codemap.sh generate`. Do not edit by hand. The Orca automation
@@ -17,7 +17,7 @@
 ## Repository at a glance
 
 - **Files:** 1810 · **Lines:** 526410 · **Bytes:** 21778746
-- **Working tree:** 0 non-clean path(s)
+- **Working tree:** 1 non-clean path(s)
 - **HTTP routes:** 0 across 0 files ()
 
 ### Languages
@@ -113,13 +113,13 @@
 
 ### Recent commits (top 10)
 
-- `9f0b742526e6` docs: record detector false-negative blocker
-- `3d4c449dd8ae` docs: record host boundary probe
-- `0a591b12c405` docs: refresh code map
-- `c0a156a5eb9d` docs: record CLI source confinement probe
-- `e8b062c97391` docs: record Claude tool egress proof
-- `0e5e89b2abf3` docs: record Codex tool cycle egress proof
-- `c5d79c100134` docs: record Claude relay feasibility
-- `551f90d8a879` docs: record Codex tool result mediation
-- `d343546a6ba3` docs: record Codex media egress refusal
-- `b9c4d551f5e0` docs: refresh code map
+- `7fd053468892` docs: refresh code map after PS-5 research
+- `1e8405424792` docs: qualify Claude gateway credential precedence
+- `3c6ad3e9b982` docs: record Anthropic gateway policy limits
+- `3645c1c22434` docs: resolve PS-5 Claude auth route feasibility
+- `8093ac4d735c` docs: record headless Codex OAuth blocker
+- `974d711bf22e` docs: record PS-6 fail-closed replay
+- `ac2505ff7caf` docs: clarify Codex gateway OAuth boundary
+- `3e08de54bcb9` docs: link Hacienda spreadsheet remediation
+- `f1ff70117bb8` docs: track Hacienda spreadsheet advisory
+- `004175b0ad48` docs: refresh code map
