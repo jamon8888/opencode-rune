@@ -1,0 +1,7 @@
+#:schema ../plugin.schema.json
+id = "privacy"
+name = "Privacy"
+version = "0.2.0"
+contract = "1.5"
+description = "Pseudonymisation reversible locale via hacienda-engine : panneau par dossier (icône secure + nb de PII), dialogue d'étapes de traitement, profils machine pour les modèles (NER, embeddings, OCR)"
+entry = "init.js"

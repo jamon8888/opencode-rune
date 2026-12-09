@@ -1,18 +1,23 @@
 import http from "node:http"
+import { Readable } from "node:stream"
+import { pipeline } from "node:stream/promises"
 
 const raw = ["Jean Dupont", "jean.dupont@example.test", "+33 6 12 34 56 78"]
 const rawLabels = ["person", "email", "phone"]
-const state = { requests: 0, transformed: 0, rawAtRelay: 0, haciendaCalls: 0, haciendaEntities: 0, redactionErrors: 0, lastRedactionFailure: null, lastRemainingKinds: [], providerErrors: 0 }
-let redactionTail = Promise.resolve()
+const state = { requests: 0, transformed: 0, rawAtRelay: 0, haciendaCalls: 0, haciendaEntities: 0, redactionErrors: 0, lastRedactionFailure: null, lastRemainingKinds: [], providerErrors: 0, busyRefusals: 0 }
+const maxBodyBytes = 8 * 1024 * 1024
+let activeRequests = 0
 const containsRaw = (value) => raw.some((item) => value.includes(item))
 
-const redactText = async (text) => {
+const redactText = async (text, signal) => {
+  if (!text.trim()) return text
   state.haciendaCalls++
   const response = await fetch(`${process.env.HACIENDA_URL}/v1/pii/redact`, {
     method: "POST",
     headers: { authorization: `Bearer ${process.env.HACIENDA_TOKEN}`, "content-type": "application/json" },
     body: JSON.stringify({ text }),
-    signal: AbortSignal.timeout(15_000),
+    redirect: "error",
+    signal,
   })
   if (!response.ok) {
     const error = new Error("Hacienda refused redaction")
@@ -35,19 +40,22 @@ const redactText = async (text) => {
   return result.redacted_text
 }
 
-const redactMessages = async (messages) => {
-  if (!Array.isArray(messages) || messages.some((message) =>
-    !message || typeof message !== "object" || Array.isArray(message) ||
-    typeof message.content !== "string" || Object.keys(message).some((key) => !["role", "content"].includes(key)))) {
-    const error = new Error("unsupported request shape")
-    error.code = "unsupported-request-shape"
-    throw error
+const redactValue = async (value, signal) => {
+  if (typeof value === "string") return redactText(value, signal)
+  if (Array.isArray(value)) {
+    const sanitized = []
+    for (const child of value) sanitized.push(await redactValue(child, signal))
+    return sanitized
   }
-  const sanitized = []
-  for (const message of messages) {
-    sanitized.push({ ...message, content: message.content ? await redactText(message.content) : message.content })
+  if (value && typeof value === "object") {
+    const sanitized = Object.create(null)
+    for (const [key, child] of Object.entries(value)) {
+      if (await redactText(key, signal) !== key) throw Object.assign(new Error("personal-data-property-name"), { code: "personal-data-property-name" })
+      sanitized[key] = await redactValue(child, signal)
+    }
+    return sanitized
   }
-  return sanitized
+  return value
 }
 
 const server = http.createServer(async (req, res) => {
@@ -56,13 +64,31 @@ const server = http.createServer(async (req, res) => {
     res.end(JSON.stringify(state))
     return
   }
-  if (req.method !== "POST" || !req.url?.startsWith("/v1/")) {
+  const requestUrl = new URL(req.url, "http://relay")
+  if (req.method !== "POST" || requestUrl.pathname !== "/v1/chat/completions" || requestUrl.search) {
     res.writeHead(404).end()
     return
   }
 
+  if (activeRequests >= 8) {
+    state.busyRefusals++
+    res.writeHead(503).end("redaction capacity unavailable")
+    return
+  }
+  activeRequests++
+  try {
   const chunks = []
-  for await (const chunk of req) chunks.push(chunk)
+  let bodySize = 0
+  let oversized = Number(req.headers["content-length"]) > maxBodyBytes
+  for await (const chunk of req) {
+    bodySize += chunk.length
+    if (bodySize > maxBodyBytes) oversized = true
+    if (!oversized) chunks.push(chunk)
+  }
+  if (oversized) {
+    res.writeHead(413).end("request too large")
+    return
+  }
   let body
   try {
     body = JSON.parse(Buffer.concat(chunks).toString())
@@ -72,17 +98,27 @@ const server = http.createServer(async (req, res) => {
   }
   state.requests++
   if (containsRaw(JSON.stringify(body))) state.rawAtRelay++
+  if (!body || typeof body !== "object" || Array.isArray(body) || !Array.isArray(body.messages)) {
+    res.writeHead(400).end()
+    return
+  }
 
   let clean
+  const controller = new AbortController()
+  const timeout = setTimeout(() => controller.abort(), 60_000)
+  const cancel = () => { if (!res.writableEnded) controller.abort() }
+  req.once("aborted", cancel)
+  res.once("close", cancel)
   try {
-    const redaction = redactionTail.then(() => redactMessages(body.messages))
-    redactionTail = redaction.then(() => undefined, () => undefined)
-    clean = JSON.stringify({ ...body, messages: await redaction })
+    clean = JSON.stringify(await redactValue(body, controller.signal))
     if (containsRaw(clean)) throw new Error("raw marker remains in transformed body")
   } catch (error) {
     state.redactionErrors++
-    state.lastRedactionFailure = typeof error.code === "string" ? error.code : error.name === "TimeoutError" ? "hacienda-timeout" : "redaction-internal-error"
-    res.writeHead(502).end("local redaction unavailable")
+    state.lastRedactionFailure = typeof error.code === "string" ? error.code : ["AbortError", "TimeoutError"].includes(error.name) ? "hacienda-aborted" : "redaction-internal-error"
+    clearTimeout(timeout)
+    req.off("aborted", cancel)
+    res.off("close", cancel)
+    if (!res.destroyed) res.writeHead(502).end("local redaction unavailable")
     return
   }
 
@@ -91,6 +127,8 @@ const server = http.createServer(async (req, res) => {
       method: "POST",
       headers: { "content-type": "application/json", authorization: "Bearer synthetic" },
       body: clean,
+      redirect: "manual",
+      signal: controller.signal,
     })
     if (!upstream.ok || !upstream.body) {
       state.providerErrors++
@@ -102,12 +140,24 @@ const server = http.createServer(async (req, res) => {
       "content-type": upstream.headers.get("content-type") || "text/event-stream",
       "cache-control": "no-cache",
     })
-    for await (const chunk of upstream.body) res.write(chunk)
-    res.end()
+    await pipeline(Readable.fromWeb(upstream.body), res)
   } catch {
     state.providerErrors++
-    res.writeHead(502).end("provider unavailable")
+    if (res.headersSent) res.destroy()
+    else if (!res.destroyed) res.writeHead(502).end("provider unavailable")
+  } finally {
+    clearTimeout(timeout)
+    req.off("aborted", cancel)
+    res.off("close", cancel)
+  }
+  } catch {
+    if (res.headersSent) return res.destroy()
+    return res.writeHead(502).end("relay unavailable")
+  } finally {
+    activeRequests--
   }
 })
 
+server.headersTimeout = 10_000
+server.requestTimeout = 30_000
 server.listen(8080, "0.0.0.0")

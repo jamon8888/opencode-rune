@@ -1,0 +1,82 @@
+name: Sync upstream dev and releases
+
+on:
+  schedule:
+    - cron: "17 */6 * * *"
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: dev
+          fetch-depth: 0
+
+      - name: Fetch upstream development and release tags
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git remote add upstream https://github.com/anomalyco/opencode-rune.git
+          git fetch upstream dev --tags
+          git push origin --tags
+
+      - name: Open upstream development pull requests
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # This automation owns bot/upstream-dev; target branches are never force-pushed.
+          git push --force origin refs/remotes/upstream/dev:refs/heads/bot/upstream-dev
+          for base in dev integration; do
+            if ! git ls-remote --exit-code --heads origin "$base" >/dev/null 2>&1; then
+              continue
+            fi
+            git fetch origin "refs/heads/$base:refs/remotes/origin/$base"
+            ahead=$(git rev-list --count "origin/$base..upstream/dev")
+            if [ "$ahead" -eq 0 ]; then
+              continue
+            fi
+            number=$(gh pr list --repo "$GITHUB_REPOSITORY" --state open --base "$base" --head "$GITHUB_REPOSITORY_OWNER:bot/upstream-dev" --json number --jq '.[0].number // ""')
+            if [ -z "$number" ]; then
+              gh pr create --repo "$GITHUB_REPOSITORY" --base "$base" --head "$GITHUB_REPOSITORY_OWNER:bot/upstream-dev" --title "Sync upstream dev into $base" --body "Updates from anomalyco/opencode-rune:dev. This is a reviewable merge; the target branch is never reset. Resolve any conflicts in this PR before merging."
+            fi
+          done
+
+      - name: Mirror new upstream releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          fork_created=$(gh api "repos/$GITHUB_REPOSITORY" --jq .created_at)
+          latest=true
+          while IFS= read -r release; do
+            tag=$(jq -r .tag_name <<< "$release")
+            published=$(jq -r .published_at <<< "$release")
+            if [ "$latest" != true ] && [[ "$published" < "$fork_created" ]]; then
+              continue
+            fi
+            latest=false
+            if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              continue
+            fi
+            name=$(jq -r .name <<< "$release")
+            url=$(jq -r .html_url <<< "$release")
+            notes=$(jq -r '.body // ""' <<< "$release")
+            prerelease=$(jq -r .prerelease <<< "$release")
+            body=$(printf '%s\n\nUpstream release: %s\nRelease binaries remain hosted by upstream and are not duplicated in this fork.' "$notes" "$url")
+            jq -n \
+              --arg tag_name "$tag" \
+              --arg name "$name" \
+              --arg body "$body" \
+              --argjson prerelease "$prerelease" \
+              '{tag_name: $tag_name, name: $name, body: $body, draft: false, prerelease: $prerelease}' \
+              | gh api --method POST "repos/$GITHUB_REPOSITORY/releases" --input -
+          done < <(gh api --paginate "repos/anomalyco/opencode-rune/releases?per_page=100" --jq '.[] | select(.draft == false) | @json')
