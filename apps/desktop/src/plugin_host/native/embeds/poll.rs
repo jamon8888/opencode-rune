@@ -191,6 +191,12 @@ pub fn on_ime(app: &mut App, ime: &rune::Ime) -> bool {
         let Some(tid) = app.kernel.slots.get(&EMBEDS).focused_embed_tab else {
             return false;
         };
+        if !rune::Tracked::untracked(&app.workspace_panes.browser)
+            .host
+            .tab_ime_needs_dispatch(tid, ime)
+        {
+            return false;
+        }
         app.workspace_panes.browser.host.embed_ime(tid, ime)
     }
 }
@@ -204,9 +210,8 @@ pub fn poll(app: &mut App, tx: &mut Tx) -> bool {
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        if app.kernel.slots.get(&EMBEDS).entries.is_empty()
-            && app.kernel.slots.get(&EMBEDS).pending_cdp.is_empty()
-        {
+        let embeds = app.kernel.slots.untracked(&EMBEDS);
+        if embeds.entries.is_empty() && embeds.pending_cdp.is_empty() {
             return false;
         }
         let mut changed = false;
@@ -389,7 +394,7 @@ pub fn engine_version(app: &App) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = std::hash::DefaultHasher::new();
         app.use_mock_browser().hash(&mut h);
-        format!("{:?}", app.workspace_panes.browser.host.status()).hash(&mut h);
+        super::super::browser::hash_engine_status(&app.workspace_panes.browser.host.status(), &mut h);
         h.finish()
     }
     #[cfg(target_arch = "wasm32")]
@@ -401,11 +406,25 @@ pub fn engine_version(app: &App) -> u64 {
 
 /// Version hash for `Dep::Embed(plugin, id)`.
 pub fn version(app: &App, plugin: &str, id: &str) -> u64 {
-    app.kernel
-        .slots
-        .get(&EMBEDS)
-        .get_owned(plugin, id)
-        .map_or(0, |e| e.phase.version_hash())
+    let Some(entry) = app.kernel.slots.get(&EMBEDS).get_owned(plugin, id) else {
+        return 0;
+    };
+    let base = entry.phase.version_hash();
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(tab_id) = entry.phase.tab_id() {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::hash::DefaultHasher::new();
+        let key = format!("plugin-embed-{id}");
+        let host = &rune::Tracked::untracked(&app.workspace_panes.browser).host;
+        (base, host.surface_ime_stamp(&key, tab_id)).hash(&mut h);
+        return h.finish();
+    }
+    base
+}
+
+/// Whether `plugin` currently has any embed entries.
+pub fn has_any(app: &App, plugin: &str) -> bool {
+    app.kernel.slots.get(&EMBEDS).entries.values().any(|e| &*e.plugin_id == plugin)
 }
 
 /// Per-plugin embed state hashes for `Embeds.Changed`.

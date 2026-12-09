@@ -144,6 +144,7 @@ impl crate::BrowserHost {
     }
 
     pub fn drain_cdp_events(&mut self) -> impl Iterator<Item = crate::client::CdpEvent> + '_ {
+        self.cdp_barrier.on_pop(self.cdp_events.len() as u64);
         self.cdp_events.drain(..)
     }
 
@@ -288,6 +289,11 @@ impl crate::BrowserHost {
     /// Returns the currently registered loopback tunnel proxy for `server_id`, if any.
     pub fn remote_proxy(&self, server_id: &str) -> Option<&crate::protocol::RemoteProxyConfig> {
         self.remote_proxies.get(server_id.trim())
+    }
+
+    /// True when at least one engine-closed tab notification is queued.
+    pub fn has_closed_tabs(&self) -> bool {
+        !self.closed_tabs.is_empty()
     }
 
     /// Drains `(tab_id, fatal_close)` for tabs closed by the engine (`EngineMsg::TabClosed`) so the

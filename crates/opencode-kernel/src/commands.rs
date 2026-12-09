@@ -34,6 +34,14 @@ impl From<&'static str> for CommandTitle {
     }
 }
 
+/// What a `/slash` command's argument completes as in the composer (Desktop's
+/// `slashComplete`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SlashComplete {
+    /// A directory path (`/cd`): the composer lists the directories it matches.
+    Directory,
+}
+
 /// One registered command entry targeting host state `S`.
 pub struct CommandEntry<S> {
     pub id: &'static str,
@@ -54,6 +62,8 @@ pub struct CommandEntry<S> {
     /// What its `/slash` does with the words typed after it, trimmed and possibly none, when it
     /// takes any (Desktop's `slashArguments`).
     pub words: Option<fn(&mut S, &str, &mut rune::Tx)>,
+    /// What its `/slash` argument completes as in the composer (Desktop's `slashComplete`).
+    pub complete: Option<SlashComplete>,
 }
 
 impl<S> Clone for CommandEntry<S> {
@@ -105,6 +115,7 @@ impl<S> CommandEntry<S> {
             enabled: always_enabled,
             run,
             words: None,
+            complete: None,
         }
     }
 
@@ -129,6 +140,7 @@ impl<S> CommandEntry<S> {
             enabled: always_enabled,
             run,
             words: None,
+            complete: None,
         }
     }
 
@@ -153,6 +165,7 @@ impl<S> CommandEntry<S> {
             enabled: always_enabled,
             run,
             words: None,
+            complete: None,
         }
     }
 
@@ -176,7 +189,14 @@ impl<S> CommandEntry<S> {
         self
     }
 
-    /// Attaches a default shortcut spec (for example `"mod+shift+k"`), overridable by command id.
+    /// Makes the composer list directories for the `/slash` argument (Desktop's
+    /// `slashComplete: "directory"`).
+    pub const fn slash_complete(mut self, complete: SlashComplete) -> Self {
+        self.complete = Some(complete);
+        self
+    }
+
+    /// Attaches a default shortcut spec (for example `"alt+shift+mod+k"`), overridable by command id.
     pub const fn keybind(mut self, spec: &'static str) -> Self {
         self.keybind = Some(spec);
         self

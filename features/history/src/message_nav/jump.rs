@@ -346,13 +346,23 @@ fn created(id: &str) -> i64 {
 pub fn history(server: &Server, sid: &str, attachment: &str) -> Result<Vec<Prompt>, String> {
     let mut out = Vec::new();
     let mut cursor: Option<String> = None;
+    let mut cursor_retried = false;
     loop {
         let after = cursor.as_deref().map(|c| format!("&cursor={}", percent_encode(c))).unwrap_or_default();
         // Matches `packages/app/src/session/dialog-jump-to-message.tsx:121` (30 s per page,
         // with `experimental-media-uri` so large attachments stay refs).
-        let page = server
+        let page = match server
             .read_media_refs_within(&format!("/api/session/{sid}/message?type=user&limit=200{after}"), Duration::from_secs(30))
-            .map_err(|e| e.to_string())?;
+        {
+            Ok(page) => page,
+            Err(e) if cursor.is_some() && !cursor_retried && e.is_invalid_cursor_error() => {
+                cursor = None;
+                cursor_retried = true;
+                out.clear();
+                continue;
+            }
+            Err(e) => return Err(e.to_string()),
+        };
         for m in page["data"].as_array().into_iter().flatten().filter(|m| m["type"] == "user") {
             out.push(Prompt {
                 id: m["id"].as_str().unwrap_or_default().to_owned(),
@@ -603,7 +613,7 @@ pub fn view<H: MessageNavHost + 'static>(s: &H, p: &Pal, cx: &Cx<H>) -> [El; 2] 
         .on_edit(|s: &mut H| &mut s.jump_mut().search)
         .on_input_change(|s: &mut H, tx: &mut Tx| on_query_change(s, tx))
         .on_input_key(|s: &mut H, ev, tx| key_or_shortcut(s, ev, tx));
-    let clear = (typed && !opening).then(|| clear_button_shell(p).on_press_tx(|s: &mut H, tx: &mut Tx| clear_search(s, tx)));
+    let clear = (typed && !opening).then(|| clear_button_shell(p).on_press(|s: &mut H, tx: &mut Tx| clear_search(s, tx)));
     let search = row()
         .key("jump-field")
         .h(28.0)
@@ -626,7 +636,7 @@ pub fn view<H: MessageNavHost + 'static>(s: &H, p: &Pal, cx: &Cx<H>) -> [El; 2] 
             let (pick, hover_id) = (r.prompt.id.clone(), r.prompt.id.clone());
             let item = row_shell(p, r, &query, is_active, now_ms)
                 .on_hover_change(move |s: &mut H, inside, tx: &mut Tx| on_row_hover(s, &hover_id, inside, tx))
-                .on_press_tx(move |s: &mut H, tx: &mut Tx| choose(s, &pick, tx));
+                .on_press(move |s: &mut H, tx: &mut Tx| choose(s, &pick, tx));
             el = el.child(item);
         }
         (el, list_rows.len() as f32 * (ROW_H + ROW_GAP) - ROW_GAP + 6.0)
@@ -641,8 +651,8 @@ pub fn view<H: MessageNavHost + 'static>(s: &H, p: &Pal, cx: &Cx<H>) -> [El; 2] 
     };
     let retry = matches!(host.jump().machine, State::Failed { .. }).then(|| {
         button(opencode_i18n::t!("common.retry"), ButtonVariant::Neutral)
-            .on_press_tx(|s: &mut H, tx: &mut Tx| on_retry(s, tx))
-            .build(kit(p))
+            .on_press(|s: &mut H, tx: &mut Tx| on_retry(s, tx))
+            .build(&kit(p))
             .key("jump-retry")
     });
     let scroll = scroller("jump-scroll").bar(Bar::MenuScroll).build::<H>(p, col().role("listbox").w_full().h(scroll_h), list);

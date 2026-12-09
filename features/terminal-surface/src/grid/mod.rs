@@ -21,6 +21,12 @@ use terminal::{CursorShape, TerminalSnapshot};
 
 pub(crate) use self::pointer::poll_edge_scroll;
 pub use self::quote::{QuotePlace, QuoteSource};
+pub use self::rows::{clear_idle_rows, trim_hidden_rows};
+pub(crate) use self::rows::{
+    estimated_bytes as grid_rows_estimated_bytes, evict_expired_rows, evict_tab_rows,
+    evict_tab_rows_if_hidden, has_cached_rows, is_tab_active_in_grid, is_tab_narrow_shown,
+    mark_tab_narrow_shown, scan_hidden_rows, trim_hidden_rows_for_pane,
+};
 use self::pointer::{ViewportInput, attach_text_drag, attach_viewport_handlers, render_quote_bar, render_scrollbar};
 use self::rows::{build_rows, cell_fg_color};
 use crate::mount::TextDrag;
@@ -58,27 +64,16 @@ thread_local! {
     static CUSTOM: Cell<Option<&'static str>> = const { Cell::new(None) };
 }
 
-fn css_family(name: &str) -> String {
-    if !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_') {
-        return name.to_owned();
-    }
-    format!("\"{}\"", name.replace('\\', "\\\\").replace('"', "\\\""))
-}
-
-/// Puts installed family `name` (empty for none) before the terminal's default face. Each
-/// distinct name is kept for the app's life, as a text style names its family.
+/// Puts installed family `name` (empty for none) before the terminal's default face.
+///
+/// Delegates to `opencode_ui::terminal_font::resolve_custom` so built-ins borrow static literals,
+/// installed families canonicalize and deduplicate without a breaking entry cap, and unresolvable
+/// names fall back without leaking memory.
 pub fn set_custom_font(name: &str) {
-    thread_local! {
-        static KEPT: RefCell<HashMap<String, &'static str>> = RefCell::new(HashMap::new());
-    }
-    let list = (!name.is_empty()).then(|| {
-        KEPT.with_borrow_mut(|kept| {
-            *kept.entry(name.to_owned()).or_insert_with(|| {
-                Box::leak(format!("{}, OpenMono, OpenMono Icons", css_family(name)).into_boxed_str())
-            })
-        })
-    });
-    CUSTOM.set(list);
+    CUSTOM.set(opencode_ui::terminal_font::resolve_custom(
+        name,
+        opencode_ui::terminal_font::ResolveMode::Committed,
+    ));
 }
 
 pub fn terminal_font_style(knobs: &Knobs) -> (u8, TextStyle) {
@@ -148,7 +143,11 @@ fn measure(choice: u8, style: TextStyle, scale: f32) -> (f32, f32, f32) {
             style.line_px().max(style.size.ceil() + 2.0)
         };
         let m = (cw, ch, advance);
-        c.borrow_mut().insert(key, m);
+        let mut cache = c.borrow_mut();
+        if cache.len() >= 64 {
+            cache.clear();
+        }
+        cache.insert(key, m);
         m
     })
 }
@@ -229,6 +228,7 @@ pub fn render_terminal_pane<H: TerminalSurfaceHost + 'static>(
         fit_cols,
         body_h,
         focused,
+        shown,
     );
 
     // A stopped attachment keeps its last screen under Desktop's notice (`text-12-regular
@@ -304,6 +304,7 @@ fn render_viewport<H: TerminalSurfaceHost + 'static>(
     fit_cols: u16,
     body_h: f32,
     focused: bool,
+    shown: bool,
 ) -> El {
     let style_key = (font_choice, style.size.to_bits(), cell_w.to_bits(), cell_h.to_bits(), scale.to_bits());
     let avail_h = body_h.max(cell_h);
@@ -323,7 +324,7 @@ fn render_viewport<H: TerminalSurfaceHost + 'static>(
     let follows = !hovered.is_empty() && follow_mod;
 
     let cols = snap.screen_rows.first().map_or(fit_cols, |r| r.cells.len() as u16);
-    let rows = build_rows(s.terminal(), &tab.id, snap, p, style, style_key, cell_w, cell_h, scale, slot_rows);
+    let rows = build_rows(&tab.id, snap, p, style, style_key, cell_w, cell_h, scale, slot_rows, shown);
     let input = ViewportInput {
         ws_key: ws_key.to_owned(),
         tab_id: tab.id.clone(),
@@ -447,7 +448,7 @@ fn build_canvas_layer(
 
     // Phase-locked cursor overlay (kept mounted with transparent fill during off-half).
     if snap.cursor.visible && snap.cursor.in_viewport {
-        let lit = if focused && snap.cursor.blinking {
+        let lit = if focused && !host.is_window_blurred() && snap.cursor.blinking {
             host.terminal().cursor_lit(host.clock())
         } else {
             true

@@ -13,7 +13,7 @@ use crate::palette::Pal;
 use crate::user_parts::{session_link, session_of_link, session_of_raw_link, session_raw_link};
 
 /// `t` with Markdown's punctuation escaped, to sit inside a link's words.
-fn escape(t: &str) -> String {
+pub(crate) fn escape(t: &str) -> String {
     let mut out = String::with_capacity(t.len());
     for c in t.chars() {
         if matches!(c, '\\' | '`' | '*' | '_' | '[' | ']' | '<' | '>' | '#' | '~' | '|' | '!' | '(' | ')') {
@@ -28,22 +28,34 @@ fn escape(t: &str) -> String {
 /// while unknown, archived, or active-session IDs stay inline code wrapped in `session-raw:<id>`
 /// so right-clicking still opens the session reference menu (`markdown-session-links.ts`, #63083).
 pub fn rewrite(src: &str, known: impl Fn(&str) -> Option<SessionRef>) -> Option<String> {
+    rewrite_tracked(src, known).map(|(out, _)| out)
+}
+
+pub(crate) type RewriteEdit = (std::ops::Range<usize>, usize);
+
+pub(crate) fn rewrite_tracked(
+    src: &str,
+    known: impl Fn(&str) -> Option<SessionRef>,
+) -> Option<(String, Vec<RewriteEdit>)> {
     let found = find(src);
     if found.is_empty() {
         return None;
     }
-    let mut out = String::new();
+    let mut out = String::with_capacity(src.len() + found.len() * 24);
+    let mut edits = Vec::with_capacity(found.len());
     let mut at = 0;
     for (r, id) in found {
         out.push_str(&src[at..r.start]);
+        let before = out.len();
         match known(id) {
             Some(info) => out.push_str(&format!("[@{}]({})", escape(info.label(id)), session_link(id))),
             None => out.push_str(&format!("[`{id}`]({})", session_raw_link(id))),
         }
+        edits.push((r.clone(), out.len() - before));
         at = r.end;
     }
     out.push_str(&src[at..]);
-    Some(out)
+    Some((out, edits))
 }
 
 /// What the ids in `src` read as now, for a row's memo: it changes when one is looked up, renamed,
@@ -57,7 +69,7 @@ pub fn version<S: TimelineHost>(s: &S, src: &str) -> u64 {
         (id, r).hash(&mut h);
     }
     if any {
-        (s.now_ms() / 60_000).hash(&mut h);
+        (s.now_minute_ms() / 60_000).hash(&mut h);
     }
     h.finish()
 }
@@ -103,7 +115,7 @@ pub fn tip(info: &SessionRef, id: &str, now: i64) -> String {
 pub fn tips<S: TimelineHost>(s: &S, src: &str) -> Vec<(String, String)> {
     find(src)
         .into_iter()
-        .filter_map(|(_, id)| Some((session_link(id), tip(&s.session_ref(id)?, id, s.now_ms()))))
+        .filter_map(|(_, id)| Some((session_link(id), tip(&s.session_ref(id)?, id, s.now_minute_ms()))))
         .collect()
 }
 

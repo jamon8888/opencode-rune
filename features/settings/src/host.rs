@@ -16,7 +16,7 @@ use opencode_servers::health::Health;
 use opencode_servers::settings::Availability;
 use opencode_kit::wire_error::WireError;
 use opencode_ui::keymap::Section as KeymapSection;
-use rune::{Chord, El, Icon, Tx, el, icon};
+use rune::{Chord, El, Tx, el, icon};
 use rune_theme_opencode::icons as ic;
 use opencode_ui::palette::Pal;
 use opencode_kit::model::Model;
@@ -90,7 +90,7 @@ pub struct PluginSearchItem {
 pub struct PluginPageMeta {
     pub id: String,
     pub title: String,
-    pub icon: &'static Icon,
+    pub icon: rune::IconSource,
     /// Placed in the final group before Experimental and About.
     pub in_about_group: bool,
     /// Placed at the end of the server group (e.g. Pairing).
@@ -236,16 +236,12 @@ pub trait SettingsHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback +
         self.settings_mut().auto_accept = on;
         crate::persist_settings_diff(self.persists(), &before, self.settings());
     }
+    fn project_auto_accept(&self, project_id: &str) -> Option<bool> {
+        self.settings().project_auto_accept_for("local", project_id)
+    }
     fn set_project_auto_accept(&mut self, project_id: &str, value: Option<bool>) {
         let before = self.settings().to_json();
-        match value {
-            Some(on) => {
-                self.settings_mut().project_auto_accept.insert(project_id.to_owned(), on);
-            }
-            None => {
-                self.settings_mut().project_auto_accept.remove(project_id);
-            }
-        }
+        self.settings_mut().set_project_auto_accept_for("local", project_id, value);
         crate::persist_settings_diff(self.persists(), &before, self.settings());
     }
     fn set_pinch_zoom(&mut self, on: bool, tx: &mut Tx) {
@@ -291,13 +287,17 @@ pub trait SettingsHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback +
         s.code_font_name = custom_name.to_owned();
         crate::persist_settings_diff(self.persists(), &before, self.settings());
     }
-    fn set_terminal_font(&mut self, index: usize, custom_name: &str, tx: &mut Tx) {
-        tx.instant();
+    fn apply_terminal_font(&mut self, index: usize, custom_name: &str) {
         let before = self.settings().to_json();
         let s = self.settings_mut();
         s.terminal_font = index.min(crate::types::TERMINAL_FONTS.len() - 1);
         s.terminal_font_name = custom_name.to_owned();
         crate::persist_settings_diff(self.persists(), &before, self.settings());
+        self.on_settings_changed();
+    }
+    fn set_terminal_font(&mut self, index: usize, custom_name: &str, tx: &mut Tx) {
+        tx.instant();
+        self.apply_terminal_font(index, custom_name);
     }
     fn set_reduce_motion(&mut self, mode: ReduceMotion) {
         let before = self.settings().to_json();
@@ -440,6 +440,9 @@ pub trait SettingsHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback +
     fn touch_project(&mut self, id: &str) {
         let _ = id;
     }
+    fn hide_project(&mut self, id: &str, tx: &mut Tx) {
+        let _ = (id, tx);
+    }
     fn project_has_unread(&self, project: &Project) -> bool {
         let _ = project;
         false
@@ -581,15 +584,6 @@ pub trait SettingsHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback +
     fn migrate_new_navigation(&mut self) {}
     /// Whether this window is a dedicated popped-out Settings window (`platform.settingsWindow`).
     fn is_settings_window(&self) -> bool {
-        false
-    }
-    /// Whether Settings can be popped out into a separate window (`surface.canPopOut()`).
-    fn can_pop_out_settings(&self) -> bool {
-        false
-    }
-    /// Moves (or opens) Settings in its own dedicated window (`surface.popOut()`).
-    fn pop_out_settings(&mut self, tx: &mut Tx) -> bool {
-        let _ = tx;
         false
     }
     fn open_external(&mut self, url: &str, tx: &mut Tx) {

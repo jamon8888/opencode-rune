@@ -1,753 +1,671 @@
 //! Pure projection engine for New navigation's Sessions list
-//! (`packages/app/src/shell/navigation/{view,source,contract}.ts`, `opencode#67793`).
+//! (`packages/app/src/shell/navigation/view.ts`, `opencode#67793`).
 
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
-use opencode_feature_settings::new_navigation::{GroupBy, NavigationSettings, ShowCount};
-use opencode_i18n::t;
-use opencode_kit::servers::ServerKey;
+use opencode_feature_settings::new_navigation::{GroupBy, NavigationSettings, ShowWindow};
 
-use super::groups::{GroupsDoc, NavGroup, nav_key};
-use crate::tabs::pins::{self, PinItem};
-use crate::{App, Route, TabStatus};
+use super::groups::nav_key;
+pub use super::model::*;
+pub use super::source::collect_input;
 
-const WEEK_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Status {
-    Approval,
-    Question,
-    Working,
-    Failed,
-    Unread,
-    Idle,
-}
+/// The windows Show more widens through, in days (`SHOW_STEPS`, `view.ts`, `opencode#69404`).
+const SHOW_STEPS: [Option<i64>; 4] = [Some(1), Some(7), Some(30), None];
 
-impl Status {
-    pub const ALL: [Self; 6] = [Self::Approval, Self::Question, Self::Working, Self::Failed, Self::Unread, Self::Idle];
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Approval => "approval",
-            Self::Question => "question",
-            Self::Working => "working",
-            Self::Failed => "failed",
-            Self::Unread => "unread",
-            Self::Idle => "idle",
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Approval => t!("navigation.status.approval"),
-            Self::Question => t!("navigation.status.question"),
-            Self::Working => t!("navigation.status.working"),
-            Self::Failed => t!("navigation.status.failed"),
-            Self::Unread => t!("navigation.status.unread"),
-            Self::Idle => t!("navigation.status.idle"),
-        }
-    }
-
-    pub fn parse(v: &str) -> Option<Self> {
-        match v {
-            "approval" => Some(Self::Approval),
-            "question" => Some(Self::Question),
-            "working" => Some(Self::Working),
-            "failed" => Some(Self::Failed),
-            "unread" => Some(Self::Unread),
-            "idle" => Some(Self::Idle),
-            _ => None,
-        }
-    }
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Filters {
-    pub status: Vec<Status>,
-    pub project: Vec<String>,
-    pub server: Vec<ServerKey>,
-}
-
-impl Filters {
-    pub fn active_count(&self) -> usize {
-        self.status.len() + self.project.len() + self.server.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.active_count() == 0
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct FamilyRequest {
-    pub kind: Status,
-    pub since: i64,
-}
-
-#[derive(Clone, Debug)]
-pub struct NavSession {
-    pub key: String,
-    pub uid: String,
-    pub server: ServerKey,
-    pub id: String,
-    pub parent_id: Option<String>,
-    pub title: String,
-    pub project_id: Option<String>,
-    pub project_name: String,
-    pub branch: Option<String>,
-    pub worktree: Option<String>,
-    pub running_children: usize,
-    pub status: Status,
-    pub request_since: Option<i64>,
-    pub run_since: Option<i64>,
-    pub activity: i64,
-    pub archived: bool,
-    pub hidden: bool,
-    pub hidden_at: Option<i64>,
-}
-
-#[derive(Clone, Debug)]
-pub struct NavDraft {
-    pub key: String,
-    pub uid: String,
-    pub id: String,
-    pub server: ServerKey,
-    pub project_id: Option<String>,
-    pub preview: String,
-    pub updated: i64,
-}
-
-#[derive(Clone, Debug)]
-pub struct NavServer {
-    pub key: ServerKey,
-    pub name: String,
-}
-
-#[derive(Clone, Debug)]
-pub struct NavProject {
-    pub server: ServerKey,
-    pub id: String,
-    pub name: String,
-}
-
-pub struct ViewInput {
-    pub sessions: Vec<NavSession>,
-    pub drafts: Vec<NavDraft>,
-    pub pins: Vec<String>,
-    pub groups: GroupsDoc,
-    pub selected: Option<String>,
-    pub now: i64,
-    pub servers: Vec<NavServer>,
-    pub projects: Vec<NavProject>,
-    pub filters: Filters,
-    pub collapsed: HashSet<String>,
-    pub expanded: HashMap<String, usize>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SectionKind {
-    Drafts,
-    Pinned,
-    Group,
-    Main,
-    Working,
-    Archived,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StatusBucket {
-    Attention,
-    Running,
-    Recent,
-}
-
-#[derive(Clone, Debug)]
-pub enum SectionHeading {
-    Pinned,
-    Status(StatusBucket),
-    Project { name: String },
-    Server { name: String },
-    Group(NavGroup),
-    Running,
-    Archived,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum HiddenMark {
-    Attention,
-    Unread,
-}
-
-#[derive(Clone, Debug)]
-pub struct SessionRow {
-    pub key: String,
-    pub uid: String,
-    pub session: NavSession,
-    pub status: Status,
-    pub request: Option<FamilyRequest>,
-    pub depth: usize,
-    pub pinned: bool,
-    pub selected: bool,
-    pub archived: bool,
-    pub hidden_until_reply: bool,
-}
-
-#[derive(Clone, Debug)]
-pub struct DraftRow {
-    pub key: String,
-    pub uid: String,
-    pub draft: NavDraft,
-    pub selected: bool,
-}
-
-#[derive(Clone, Debug)]
-pub enum Row {
-    Draft(DraftRow),
-    Session(SessionRow),
-}
-
-impl Row {
-    pub fn key(&self) -> &str {
-        match self { Self::Draft(d) => &d.key, Self::Session(s) => &s.key }
-    }
-
-    pub fn uid(&self) -> &str {
-        match self { Self::Draft(d) => &d.uid, Self::Session(s) => &s.uid }
-    }
-
-    pub fn selected(&self) -> bool {
-        match self { Self::Draft(d) => d.selected, Self::Session(s) => s.selected }
-    }
-
-    fn forced(&self) -> bool {
-        match self { Self::Draft(d) => d.selected, Self::Session(s) => s.selected || s.request.is_some() }
-    }
-
-    fn activity(&self) -> i64 {
-        match self { Self::Draft(d) => d.draft.updated, Self::Session(s) => s.session.activity }
-    }
-}
-
-pub struct Section {
-    pub id: String,
-    pub kind: SectionKind,
-    pub heading: Option<SectionHeading>,
-    pub collapsed: bool,
-    pub rows: Vec<Row>,
-    pub total: usize,
-    pub more: usize,
-    pub hidden_mark: Option<HiddenMark>,
-}
-
-pub struct ListView {
-    pub sections: Vec<Section>,
-    pub order: Vec<String>,
-    pub empty: bool,
-    pub filtered_out: bool,
-}
-
-pub fn more_step(_kind: SectionKind, settings: &NavigationSettings) -> usize {
+pub fn show_window_days(settings: &NavigationSettings) -> Option<i64> {
     match settings.show {
-        ShowCount::N5 => 5,
-        ShowCount::N10 => 10,
-        ShowCount::N30 => 30,
-        ShowCount::Week => 10,
-        ShowCount::All => usize::MAX / 4,
+        ShowWindow::Day => Some(1),
+        ShowWindow::Week => Some(7),
+        ShowWindow::Month => Some(30),
+        ShowWindow::Custom => Some(i64::from(settings.show_days)),
+        ShowWindow::All => None,
     }
 }
 
-fn family_requests(sessions: &[NavSession], subagents: bool) -> HashMap<String, FamilyRequest> {
-    let mut children: HashMap<String, Vec<usize>> = HashMap::new();
-    for (idx, s) in sessions.iter().enumerate() {
-        if let Some(pid) = &s.parent_id {
-            children.entry(nav_key(&s.server, pid)).or_default().push(idx);
+/// Where a section's time window starts, or `None` when it shows everything (`sectionSince`,
+/// `view.ts`, `opencode#69404`). Each Show more click widens to the next step that adds a row.
+fn section_since(
+    section_id: &str,
+    entries: &[SessionEntry],
+    input: &ViewInput,
+    settings: &NavigationSettings,
+    is_forced: &dyn Fn(usize, &NavSession) -> bool,
+) -> Option<i64> {
+    let base = show_window_days(settings)?;
+    let inside = |days: Option<i64>| -> usize {
+        entries
+            .iter()
+            .filter(|e| {
+                let s = &input.sessions[e.idx];
+                is_forced(e.idx, s)
+                    || days.is_none_or(|d| s.activity >= input.now.saturating_sub(d.saturating_mul(DAY_MS)))
+            })
+            .count()
+    };
+    let mut reveals: Vec<Option<i64>> = Vec::with_capacity(SHOW_STEPS.len());
+    for step in SHOW_STEPS {
+        let wider = step.is_none_or(|d| d > base);
+        if wider {
+            let prev = reveals.last().copied().unwrap_or(Some(base));
+            if inside(step) > inside(prev) {
+                reveals.push(step);
+            }
         }
     }
-    fn collect_below(
-        idx: usize,
-        sessions: &[NavSession],
-        children: &HashMap<String, Vec<usize>>,
-        seen: &mut HashSet<String>,
-        out: &mut Vec<FamilyRequest>,
-    ) {
-        let Some(kids) = children.get(&sessions[idx].key) else { return };
-        for &cidx in kids {
-            let c = &sessions[cidx];
-            if !seen.insert(c.key.clone()) {
-                continue;
-            }
-            if matches!(c.status, Status::Approval | Status::Question) {
-                out.push(FamilyRequest { kind: c.status, since: c.request_since.unwrap_or(c.activity) });
-            }
-            collect_below(cidx, sessions, children, seen, out);
-        }
+    let clicks = input.expanded.get(section_id).copied().unwrap_or(0).min(reveals.len());
+    let days = if clicks == 0 { Some(base) } else { reveals[clicks - 1] };
+    days.map(|d| input.now.saturating_sub(d.saturating_mul(DAY_MS)))
+}
+
+fn family_requests(sessions: &[Rc<NavSession>], subagents: bool) -> HashMap<usize, FamilyRequest> {
+    if !sessions.iter().any(|s| matches!(s.status, Status::Approval | Status::Question)) {
+        return HashMap::new();
     }
-    let mut out = HashMap::new();
+    let by_key: HashMap<&str, usize> = if !subagents {
+        sessions.iter().enumerate().map(|(i, s)| (s.key.as_str(), i)).collect()
+    } else {
+        HashMap::new()
+    };
+    let mut out: HashMap<usize, FamilyRequest> = HashMap::new();
+    let mut record = |target: usize, req: FamilyRequest| {
+        out.entry(target)
+            .and_modify(|cur| {
+                if req.since < cur.since {
+                    *cur = req;
+                }
+            })
+            .or_insert(req);
+    };
     for (idx, s) in sessions.iter().enumerate() {
-        let mut found = Vec::new();
-        if matches!(s.status, Status::Approval | Status::Question) {
-            found.push(FamilyRequest { kind: s.status, since: s.request_since.unwrap_or(s.activity) });
+        if !matches!(s.status, Status::Approval | Status::Question) {
+            continue;
         }
-        if !subagents && s.parent_id.is_none() {
-            let mut seen = HashSet::new();
-            seen.insert(s.key.clone());
-            collect_below(idx, sessions, &children, &mut seen, &mut found);
-        }
-        if let Some(oldest) = found.into_iter().min_by_key(|r| r.since) {
-            out.insert(s.key.clone(), oldest);
+        let req = FamilyRequest { kind: s.status, since: s.request_since.unwrap_or(s.activity) };
+        record(idx, req);
+        if !subagents && s.parent_id.is_some() {
+            let mut seen = HashSet::with_capacity(8);
+            seen.insert(idx);
+            let mut cur = idx;
+            while let Some(pid) = sessions[cur].parent_id.as_deref() {
+                let pkey = nav_key(&sessions[cur].server, pid);
+                let Some(&pidx) = by_key.get(pkey.as_str()) else { break };
+                if !seen.insert(pidx) {
+                    break;
+                }
+                cur = pidx;
+                if sessions[cur].parent_id.is_none() {
+                    record(cur, req);
+                    break;
+                }
+            }
         }
     }
     out
 }
 
-fn project_filter_key(server: &ServerKey, project_id: Option<&str>) -> String {
-    match project_id {
-        Some(id) => nav_key(server, id),
-        None => "none".to_owned(),
-    }
-}
-
-fn session_matches(s: &NavSession, st: Status, f: &Filters) -> bool {
-    if !f.status.is_empty() && !f.status.contains(&st) {
-        return false;
-    }
-    if !f.server.is_empty() && !f.server.contains(&s.server) {
-        return false;
-    }
-    f.project.is_empty() || f.project.contains(&project_filter_key(&s.server, s.project_id.as_deref()))
-}
-
-fn draft_matches(d: &NavDraft, f: &Filters) -> bool {
-    if !f.status.is_empty() {
-        return false;
-    }
-    if !f.server.is_empty() && !f.server.contains(&d.server) {
-        return false;
-    }
-    f.project.is_empty() || f.project.contains(&project_filter_key(&d.server, d.project_id.as_deref()))
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Zone { Pinned, Archived, Active }
 
-struct Entry { row: Row, parent: Option<String> }
-struct Spec { id: String, kind: SectionKind, heading: Option<SectionHeading>, entries: Vec<Entry> }
+#[derive(Clone)]
+struct SessionEntry {
+    idx: usize,
+    depth: usize,
+    parent_pos: Option<usize>,
+    more: Vec<SubagentMore>,
+}
+
+enum SpecEntries {
+    Drafts(Vec<DraftRow>),
+    Sessions(Vec<SessionEntry>),
+}
+
+impl SpecEntries {
+    fn is_empty(&self) -> bool {
+        match self { Self::Drafts(v) => v.is_empty(), Self::Sessions(v) => v.is_empty() }
+    }
+}
+
+struct Spec {
+    id: String,
+    kind: SectionKind,
+    heading: Option<SectionHeading>,
+    entries: SpecEntries,
+}
 
 pub fn project(input: &ViewInput, settings: &NavigationSettings) -> ListView {
+    let n = input.sessions.len();
     let requests = family_requests(&input.sessions, settings.subagents);
-    let parent_of = |s: &NavSession| s.parent_id.as_ref().map(|pid| nav_key(&s.server, pid));
-    let needs_you = |s: &NavSession| requests.contains_key(&s.key);
+    let needs_you = |idx: usize| requests.contains_key(&idx);
     let is_hidden = |s: &NavSession| s.hidden || super::hide::is_hidden_until_reply(s, s.hidden_at);
-    let active = |s: &NavSession| needs_you(s) || (!s.archived && !is_hidden(s));
-    let status_of = |s: &NavSession| requests.get(&s.key).map_or(s.status, |r| r.kind);
+    let active = |idx: usize, s: &NavSession| needs_you(idx) || (!s.archived && !is_hidden(s));
+    let status_of = |idx: usize, s: &NavSession| requests.get(&idx).map_or(s.status, |r| r.kind);
     let listed = |s: &NavSession| settings.subagents || s.parent_id.is_none();
 
-    let shown: Vec<&NavSession> = input
-        .sessions
-        .iter()
-        .filter(|s| {
-            if !listed(s) {
-                return false;
-            }
-            if input.selected.as_deref() != Some(s.key.as_str()) && !active(s) && !settings.archived {
-                return false;
-            }
-            session_matches(s, status_of(s), &input.filters)
-        })
-        .collect();
-
     let pin_set: HashSet<&str> = input.pins.iter().map(String::as_str).collect();
-    let zones: HashMap<&str, Zone> = shown
-        .iter()
-        .map(|s| {
-            let z = if pin_set.contains(s.key.as_str()) && (active(s) || input.selected.as_deref() == Some(s.key.as_str())) {
-                Zone::Pinned
-            } else if !active(s) && settings.archived {
-                Zone::Archived
-            } else {
-                Zone::Active
-            };
-            (s.key.as_str(), z)
-        })
-        .collect();
+    let selected_key = input.selected.as_deref();
 
-    let attached = |s: &NavSession| -> bool {
-        let Some(p) = parent_of(s) else { return false };
-        let Some(&pz) = zones.get(p.as_str()) else { return false };
-        let Some(&oz) = zones.get(s.key.as_str()) else { return false };
-        oz != Zone::Pinned && (pz == Zone::Archived) == (oz == Zone::Archived)
+    let mut zones: Vec<Option<Zone>> = Vec::with_capacity(n);
+    let mut base_count = 0usize;
+    for (idx, s) in input.sessions.iter().enumerate() {
+        let is_listed = listed(s);
+        let is_active = active(idx, s);
+        if is_listed && (is_active || settings.archived) {
+            base_count += 1;
+        }
+        if !is_listed {
+            zones.push(None);
+            continue;
+        }
+        let is_sel = selected_key == Some(s.key.as_str());
+        if !is_sel && !is_active && !settings.archived {
+            zones.push(None);
+            continue;
+        }
+        let z = if pin_set.contains(s.key.as_str()) && (is_active || is_sel) {
+            Zone::Pinned
+        } else if !is_active && settings.archived {
+            Zone::Archived
+        } else {
+            Zone::Active
+        };
+        zones.push(Some(z));
+    }
+
+    let need_by_key = settings.subagents || !input.pins.is_empty();
+    let by_key: HashMap<&str, usize> = if need_by_key {
+        input.sessions.iter().enumerate().map(|(i, s)| (s.key.as_str(), i)).collect()
+    } else {
+        HashMap::new()
     };
 
-    let mut children: HashMap<String, Vec<&NavSession>> = HashMap::new();
-    for s in &shown {
-        if attached(s)
-            && let Some(p) = parent_of(s)
-        {
-            children.entry(p).or_default().push(*s);
+    let mut parent_idx: Vec<Option<usize>> = vec![None; n];
+    let mut children: HashMap<usize, Vec<usize>> = HashMap::new();
+    if settings.subagents {
+        for (idx, s) in input.sessions.iter().enumerate() {
+            let Some(oz) = zones[idx] else { continue };
+            if oz == Zone::Pinned {
+                continue;
+            }
+            let Some(pid) = s.parent_id.as_deref() else { continue };
+            let pkey = nav_key(&s.server, pid);
+            let Some(&pidx) = by_key.get(pkey.as_str()) else { continue };
+            let Some(pz) = zones[pidx] else { continue };
+            if (pz == Zone::Archived) == (oz == Zone::Archived) {
+                parent_idx[idx] = Some(pidx);
+                children.entry(pidx).or_default().push(idx);
+            }
         }
     }
 
     let manual_rank: HashMap<&str, usize> = input.groups.order.iter().enumerate().map(|(i, k)| (k.as_str(), i)).collect();
-    let cmp_recent = |a: &&NavSession, b: &&NavSession| b.activity.cmp(&a.activity).then_with(|| a.key.cmp(&b.key));
-    let cmp_manual = |a: &&NavSession, b: &&NavSession| {
-        let ra = manual_rank.get(a.key.as_str()).map_or(0, |&i| i + 1);
-        let rb = manual_rank.get(b.key.as_str()).map_or(0, |&i| i + 1);
-        ra.cmp(&rb).then_with(|| cmp_recent(a, b))
+    let cmp_recent = |&a: &usize, &b: &usize| {
+        let (sa, sb) = (&input.sessions[a], &input.sessions[b]);
+        sb.activity.cmp(&sa.activity).then_with(|| sa.key.cmp(&sb.key))
     };
-    let cmp_started = |a: &&NavSession, b: &&NavSession| {
-        a.run_since.unwrap_or(i64::MAX).cmp(&b.run_since.unwrap_or(i64::MAX)).then_with(|| a.key.cmp(&b.key))
+    let cmp_manual = |&a: &usize, &b: &usize| {
+        let ra = manual_rank.get(input.sessions[a].key.as_str()).map_or(0, |&i| i + 1);
+        let rb = manual_rank.get(input.sessions[b].key.as_str()).map_or(0, |&i| i + 1);
+        ra.cmp(&rb).then_with(|| cmp_recent(&a, &b))
     };
-
-    let make_row = |s: &NavSession, depth: usize| -> Row {
-        Row::Session(SessionRow {
-            key: s.key.clone(),
-            uid: s.uid.clone(),
-            session: s.clone(),
-            status: status_of(s),
-            request: requests.get(&s.key).cloned(),
-            depth,
-            pinned: pin_set.contains(s.key.as_str()),
-            selected: input.selected.as_deref() == Some(s.key.as_str()),
-            archived: zones.get(s.key.as_str()) == Some(&Zone::Archived),
-            hidden_until_reply: !s.archived && super::hide::is_hidden_until_reply(s, s.hidden_at),
-        })
+    let cmp_started = |&a: &usize, &b: &usize| {
+        let (sa, sb) = (&input.sessions[a], &input.sessions[b]);
+        sa.run_since.unwrap_or(i64::MAX).cmp(&sb.run_since.unwrap_or(i64::MAX)).then_with(|| sa.key.cmp(&sb.key))
     };
 
-    let flatten = |root: &NavSession| -> Vec<Entry> {
-        let mut out = Vec::new();
-        let mut stack: Vec<(&NavSession, usize, Option<String>)> = vec![(root, 0, None)];
-        while let Some((cur, depth, parent)) = stack.pop() {
-            out.push(Entry { row: make_row(cur, depth), parent });
-            if let Some(kids) = children.get(&cur.key) {
-                let mut sorted = kids.clone();
-                sorted.sort_by(cmp_recent);
-                for child in sorted.into_iter().rev() {
-                    stack.push((child, depth + 1, Some(cur.key.clone())));
-                }
+    // A subagent must show while it, or one below it, needs you or is selected; otherwise it lists
+    // while it or a descendant is running, capped to `SUBAGENT_LIMIT` (`view.ts`, `opencode#68891`).
+    let mut must_show_cache: Vec<Option<bool>> = vec![None; n];
+    fn compute_must_show(
+        idx: usize,
+        input: &ViewInput,
+        requests: &HashMap<usize, FamilyRequest>,
+        children: &HashMap<usize, Vec<usize>>,
+        cache: &mut [Option<bool>],
+    ) -> bool {
+        if let Some(v) = cache[idx] {
+            return v;
+        }
+        // Break cycles defensively before recursing.
+        cache[idx] = Some(false);
+        let direct = requests.contains_key(&idx) || input.selected.as_deref() == Some(input.sessions[idx].key.as_str());
+        let v = direct
+            || children
+                .get(&idx)
+                .is_some_and(|kids| kids.iter().any(|&c| compute_must_show(c, input, requests, children, cache)));
+        cache[idx] = Some(v);
+        v
+    }
+    let mut must_show = vec![false; n];
+    if !children.is_empty() {
+        for idx in 0..n {
+            must_show[idx] = compute_must_show(idx, input, &requests, &children, &mut must_show_cache);
+        }
+    }
+    let listed_below = |idx: usize| -> bool {
+        let s = &input.sessions[idx];
+        must_show[idx] || status_of(idx, s) == Status::Working || s.running_children > 0
+    };
+
+    #[allow(clippy::too_many_arguments)]
+    fn flatten_node(
+        cur: usize,
+        depth: usize,
+        parent_pos: Option<usize>,
+        input: &ViewInput,
+        children: &HashMap<usize, Vec<usize>>,
+        must_show: &[bool],
+        listed_below: &dyn Fn(usize) -> bool,
+        cmp_recent: &dyn Fn(&usize, &usize) -> Ordering,
+        out: &mut Vec<SessionEntry>,
+    ) {
+        let pos = out.len();
+        out.push(SessionEntry { idx: cur, depth, parent_pos, more: Vec::new() });
+        let Some(kids) = children.get(&cur) else { return };
+        let mut all = kids.clone();
+        all.sort_by(cmp_recent);
+        let filtered: Vec<usize> = all.iter().copied().filter(|&c| listed_below(c)).collect();
+        let kept = cap_children(&filtered, |c| must_show[c]);
+        let before_kids = out.len();
+        for child in &kept {
+            flatten_node(*child, depth + 1, Some(pos), input, children, must_show, listed_below, cmp_recent, out);
+        }
+        if kept.len() < all.len() && out.len() > before_kids {
+            let parent = &input.sessions[cur];
+            if let Some(last) = out.last_mut() {
+                last.more.push(SubagentMore {
+                    parent_server: parent.server.clone(),
+                    parent_id: parent.id.clone(),
+                    count: all.len(),
+                    depth: depth + 1,
+                });
             }
+        }
+    }
+
+    let flatten_roots = |roots: Vec<usize>| -> Vec<SessionEntry> {
+        if children.is_empty() {
+            return roots
+                .into_iter()
+                .map(|idx| SessionEntry { idx, depth: 0, parent_pos: None, more: Vec::new() })
+                .collect();
+        }
+        let mut out = Vec::with_capacity(roots.len());
+        for root in roots {
+            flatten_node(root, 0, None, input, &children, &must_show, &listed_below, &cmp_recent, &mut out);
         }
         out
     };
 
-    let build_entries = |mut list: Vec<&NavSession>, sort: fn(&&NavSession, &&NavSession) -> Ordering| -> Vec<Entry> {
+    let build_entries = |mut list: Vec<usize>, sort: &dyn Fn(&usize, &usize) -> Ordering| -> Vec<SessionEntry> {
         list.sort_by(sort);
-        list.into_iter().flat_map(&flatten).collect()
+        flatten_roots(list)
     };
 
-    let tops: Vec<&NavSession> = shown.iter().copied().filter(|s| !attached(s)).collect();
-    let placed: Vec<&NavSession> = tops.iter().copied().filter(|s| zones.get(s.key.as_str()) == Some(&Zone::Active)).collect();
-    let shelf_keys: HashSet<&str> = if settings.running_at_bottom {
-        placed.iter().filter(|s| status_of(s) == Status::Working).map(|s| s.key.as_str()).collect()
-    } else {
-        HashSet::new()
-    };
+    let mut placed: Vec<usize> = Vec::new();
+    let mut archived_list: Vec<usize> = Vec::new();
+    for idx in 0..n {
+        if parent_idx[idx].is_some() {
+            continue;
+        }
+        match zones[idx] {
+            Some(Zone::Active) => placed.push(idx),
+            Some(Zone::Archived) => archived_list.push(idx),
+            _ => {}
+        }
+    }
 
-    let by_key: HashMap<&str, &NavSession> = input.sessions.iter().map(|s| (s.key.as_str(), s)).collect();
-    let pinned_entries: Vec<Entry> = input
+    let pinned_roots: Vec<usize> = input
         .pins
         .iter()
-        .filter_map(|k| by_key.get(k.as_str()).copied().filter(|_| zones.get(k.as_str()) == Some(&Zone::Pinned)))
-        .flat_map(&flatten)
+        .filter_map(|k| by_key.get(k.as_str()).copied().filter(|&idx| zones[idx] == Some(Zone::Pinned)))
         .collect();
-    let archived_list: Vec<&NavSession> = tops.iter().copied().filter(|s| zones.get(s.key.as_str()) == Some(&Zone::Archived)).collect();
-    let archived_entries = build_entries(archived_list, cmp_recent);
+    let pinned_entries = flatten_roots(pinned_roots);
+    let archived_entries = build_entries(archived_list, &cmp_recent);
 
     let mut drafts_sorted = input.drafts.clone();
-    drafts_sorted.sort_by(|a, b| b.updated.cmp(&a.updated));
-    let draft_entries: Vec<Entry> = drafts_sorted
+    drafts_sorted.sort_by_key(|d| std::cmp::Reverse(d.updated));
+    let draft_rows: Vec<DraftRow> = drafts_sorted
         .into_iter()
-        .filter(|d| input.selected.as_deref() == Some(d.key.as_str()) || draft_matches(d, &input.filters))
-        .map(|d| Entry {
-            row: Row::Draft(DraftRow {
-                selected: input.selected.as_deref() == Some(d.key.as_str()),
-                key: d.key.clone(),
-                uid: d.uid.clone(),
-                draft: d,
-            }),
-            parent: None,
+        .map(|d| DraftRow {
+            selected: selected_key == Some(d.key.as_str()),
+            uid: d.uid.clone(),
+            vkey: format!("nav-vdraft-{}", d.id),
+            draft: d,
         })
         .collect();
 
-    let body_sessions: Vec<&NavSession> = placed.iter().copied().filter(|s| !shelf_keys.contains(s.key.as_str())).collect();
+    let mut body_sessions: Vec<usize> = Vec::with_capacity(placed.len());
+    let mut shelf_list: Vec<usize> = Vec::new();
+    for &idx in &placed {
+        if settings.running_at_bottom && status_of(idx, &input.sessions[idx]) == Status::Working {
+            shelf_list.push(idx);
+        } else {
+            body_sessions.push(idx);
+        }
+    }
+
     let mut specs = vec![
-        Spec { id: "drafts".into(), kind: SectionKind::Drafts, heading: None, entries: draft_entries },
-        Spec { id: "pinned".into(), kind: SectionKind::Pinned, heading: Some(SectionHeading::Pinned), entries: pinned_entries },
+        Spec { id: "drafts".into(), kind: SectionKind::Drafts, heading: None, entries: SpecEntries::Drafts(draft_rows) },
+        Spec { id: "pinned".into(), kind: SectionKind::Pinned, heading: Some(SectionHeading::Pinned), entries: SpecEntries::Sessions(pinned_entries) },
     ];
 
     // User-created manual groups always show first, regardless of GroupBy (`model.ts:12`, `opencode#67795`).
     let group_ids: HashSet<&str> = input.groups.groups.iter().map(|g| g.id.as_str()).collect();
     for g in &input.groups.groups {
-        let mut members: Vec<&NavSession> = body_sessions
+        let mut members: Vec<usize> = body_sessions
             .iter()
             .copied()
-            .filter(|s| input.groups.membership.get(&s.key).map(String::as_str) == Some(g.id.as_str()))
+            .filter(|&idx| input.groups.membership.get(&input.sessions[idx].key).map(String::as_str) == Some(g.id.as_str()))
             .collect();
-        members.sort_by(cmp_manual);
+        members.sort_by(&cmp_manual);
         specs.push(Spec {
             id: format!("group:{}", g.id),
             kind: SectionKind::Group,
             heading: Some(SectionHeading::Group(g.clone())),
-            entries: members.into_iter().flat_map(&flatten).collect(),
+            entries: SpecEntries::Sessions(flatten_roots(members)),
         });
     }
-    let ungrouped_sessions: Vec<&NavSession> = body_sessions
-        .iter()
-        .copied()
-        .filter(|s| input.groups.membership.get(&s.key).is_none_or(|gid| !group_ids.contains(gid.as_str())))
-        .collect();
+    let ungrouped_sessions: Vec<usize> = if group_ids.is_empty() {
+        body_sessions
+    } else {
+        body_sessions
+            .into_iter()
+            .filter(|&idx| input.groups.membership.get(&input.sessions[idx].key).is_none_or(|gid| !group_ids.contains(gid.as_str())))
+            .collect()
+    };
 
-    match settings.group_by {
+    match settings.group_by.effective(input.servers.len()) {
         GroupBy::None => {
-            specs.push(Spec { id: "main".into(), kind: SectionKind::Main, heading: None, entries: build_entries(ungrouped_sessions, cmp_recent) });
+            specs.push(Spec { id: "main".into(), kind: SectionKind::Main, heading: None, entries: SpecEntries::Sessions(build_entries(ungrouped_sessions, &cmp_recent)) });
         }
         GroupBy::Status => {
             let (mut attn, mut run, mut rec) = (Vec::new(), Vec::new(), Vec::new());
-            for s in ungrouped_sessions {
-                if requests.contains_key(&s.key) {
-                    attn.push(s);
-                } else if status_of(s) == Status::Working {
-                    run.push(s);
+            for idx in ungrouped_sessions {
+                if requests.contains_key(&idx) {
+                    attn.push(idx);
+                } else if status_of(idx, &input.sessions[idx]) == Status::Working {
+                    run.push(idx);
                 } else {
-                    rec.push(s);
+                    rec.push(idx);
                 }
             }
-            attn.sort_by(|a, b| {
-                requests.get(&a.key).map_or(0, |r| r.since).cmp(&requests.get(&b.key).map_or(0, |r| r.since)).then_with(|| a.key.cmp(&b.key))
+            attn.sort_by(|&a, &b| {
+                requests
+                    .get(&a)
+                    .map_or(0, |r| r.since)
+                    .cmp(&requests.get(&b).map_or(0, |r| r.since))
+                    .then_with(|| input.sessions[a].key.cmp(&input.sessions[b].key))
             });
-            specs.push(Spec { id: "status:attention".into(), kind: SectionKind::Group, heading: Some(SectionHeading::Status(StatusBucket::Attention)), entries: attn.into_iter().flat_map(&flatten).collect() });
-            specs.push(Spec { id: "status:running".into(), kind: SectionKind::Group, heading: Some(SectionHeading::Status(StatusBucket::Running)), entries: build_entries(run, cmp_started) });
-            specs.push(Spec { id: "status:recent".into(), kind: SectionKind::Group, heading: Some(SectionHeading::Status(StatusBucket::Recent)), entries: build_entries(rec, cmp_recent) });
+            specs.push(Spec { id: "status:attention".into(), kind: SectionKind::Group, heading: Some(SectionHeading::Status(StatusBucket::Attention)), entries: SpecEntries::Sessions(flatten_roots(attn)) });
+            specs.push(Spec { id: "status:running".into(), kind: SectionKind::Group, heading: Some(SectionHeading::Status(StatusBucket::Running)), entries: SpecEntries::Sessions(build_entries(run, &cmp_started)) });
+            specs.push(Spec { id: "status:recent".into(), kind: SectionKind::Group, heading: Some(SectionHeading::Status(StatusBucket::Recent)), entries: SpecEntries::Sessions(build_entries(rec, &cmp_recent)) });
         }
         GroupBy::Project => {
-            let mut buckets: HashMap<String, (usize, String, Vec<&NavSession>)> = HashMap::new();
-            for s in ungrouped_sessions {
-                let (bid, rank, name) = match &s.project_id {
-                    Some(pid) => {
-                        let name = input.projects.iter().find(|p| p.server == s.server && p.id == *pid).map_or_else(|| s.project_name.clone(), |p| p.name.clone());
-                        (format!("project:{}", nav_key(&s.server, pid)), 0usize, name)
-                    }
-                    None => ("project:none".to_owned(), 1usize, String::new()),
-                };
-                buckets.entry(bid).or_insert_with(|| (rank, name, Vec::new())).2.push(s);
+            struct ProjectBucket {
+                rank: usize,
+                project_id: Option<String>,
+                name: String,
+                list: Vec<usize>,
             }
-            let mut ordered: Vec<(String, usize, String, Vec<&NavSession>)> = buckets.into_iter().map(|(id, (r, n, list))| (id, r, n, list)).collect();
-            ordered.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| rune::text::compare_names(&a.2, &b.2)));
-            for (id, _, name, list) in ordered {
-                specs.push(Spec { id, kind: SectionKind::Group, heading: Some(SectionHeading::Project { name }), entries: build_entries(list, cmp_recent) });
+            let mut buckets: HashMap<String, ProjectBucket> = HashMap::new();
+            for idx in ungrouped_sessions {
+                let s = &input.sessions[idx];
+                let (bid, rank, project_id, name) = match &s.project_id {
+                    Some(pid) => {
+                        let name = input
+                            .projects
+                            .iter()
+                            .find(|p| p.server == s.server && p.id == *pid)
+                            .map_or_else(|| s.project_name.clone(), |p| p.name.clone());
+                        (format!("project:{}", nav_key(&s.server, pid)), 0usize, Some(pid.clone()), name)
+                    }
+                    None => ("project:none".to_owned(), 1usize, None, String::new()),
+                };
+                buckets.entry(bid).or_insert_with(|| ProjectBucket { rank, project_id, name, list: Vec::new() }).list.push(idx);
+            }
+            let mut ordered: Vec<(String, ProjectBucket)> = buckets.into_iter().collect();
+            ordered.sort_by(|a, b| a.1.rank.cmp(&b.1.rank).then_with(|| rune::text::compare_names(&a.1.name, &b.1.name)));
+            for (id, bucket) in ordered {
+                specs.push(Spec {
+                    id,
+                    kind: SectionKind::Group,
+                    heading: Some(SectionHeading::Project { project_id: bucket.project_id, name: bucket.name }),
+                    entries: SpecEntries::Sessions(build_entries(bucket.list, &cmp_recent)),
+                });
             }
         }
         GroupBy::Server => {
-            let mut buckets: HashMap<String, (usize, String, Vec<&NavSession>)> = HashMap::new();
-            for s in ungrouped_sessions {
+            let mut buckets: HashMap<String, (usize, String, Vec<usize>)> = HashMap::new();
+            for idx in ungrouped_sessions {
+                let s = &input.sessions[idx];
                 let rank = input.servers.iter().position(|srv| srv.key == s.server).unwrap_or(input.servers.len());
                 let name = input.servers.get(rank).map_or_else(|| s.server.as_str().to_owned(), |srv| srv.name.clone());
-                buckets.entry(format!("server:{}", s.server.as_str())).or_insert_with(|| (rank, name, Vec::new())).2.push(s);
+                buckets.entry(format!("server:{}", s.server.as_str())).or_insert_with(|| (rank, name, Vec::new())).2.push(idx);
             }
-            let mut ordered: Vec<(String, usize, String, Vec<&NavSession>)> = buckets.into_iter().map(|(id, (r, n, list))| (id, r, n, list)).collect();
+            let mut ordered: Vec<(String, usize, String, Vec<usize>)> = buckets.into_iter().map(|(id, (r, nm, list))| (id, r, nm, list)).collect();
             ordered.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| rune::text::compare_names(&a.2, &b.2)));
             for (id, _, name, list) in ordered {
-                specs.push(Spec { id, kind: SectionKind::Group, heading: Some(SectionHeading::Server { name }), entries: build_entries(list, cmp_recent) });
+                specs.push(Spec { id, kind: SectionKind::Group, heading: Some(SectionHeading::Server { name }), entries: SpecEntries::Sessions(build_entries(list, &cmp_recent)) });
             }
         }
     }
 
-    let shelf_list: Vec<&NavSession> = placed.iter().copied().filter(|s| shelf_keys.contains(s.key.as_str())).collect();
-    specs.push(Spec { id: "working".into(), kind: SectionKind::Working, heading: Some(SectionHeading::Running), entries: build_entries(shelf_list, cmp_started) });
-    specs.push(Spec { id: "archived".into(), kind: SectionKind::Archived, heading: Some(SectionHeading::Archived), entries: archived_entries });
+    specs.push(Spec { id: "archived".into(), kind: SectionKind::Archived, heading: Some(SectionHeading::Archived), entries: SpecEntries::Sessions(archived_entries) });
+    specs.push(Spec { id: "working".into(), kind: SectionKind::Working, heading: Some(SectionHeading::Running), entries: SpecEntries::Sessions(build_entries(shelf_list, &cmp_started)) });
 
-    let mut sections = Vec::new();
+    let make_session_row = |idx: usize, depth: usize, more: Vec<SubagentMore>| -> Row {
+        let s = &input.sessions[idx];
+        Row::Session(SessionRow {
+            session: Rc::clone(s),
+            status: status_of(idx, s),
+            depth,
+            pinned: pin_set.contains(s.key.as_str()),
+            selected: selected_key == Some(s.key.as_str()),
+            archived: zones[idx] == Some(Zone::Archived),
+            hidden_until_reply: !s.archived && super::hide::is_hidden_until_reply(s, s.hidden_at),
+            more,
+        })
+    };
+
+    let mut finished = Vec::with_capacity(specs.len());
     for item in specs {
         if item.entries.is_empty() && !matches!(item.heading, Some(SectionHeading::Group(_))) {
             continue;
         }
-        sections.push(finish(item, input, settings));
+        finished.push(finish(item, input, settings, &requests, &status_of, &make_session_row));
     }
-    let order: Vec<String> = sections.iter().flat_map(|sec| sec.rows.iter().map(|r| r.uid().to_owned())).collect();
-    let base_count = input.sessions.iter().filter(|s| listed(s) && (active(s) || settings.archived)).count();
+    // A project or server with nothing inside Show's window drops out, and projects get no Show
+    // more, unless none of them would keep a row; then they all stay with Show more so older
+    // sessions stay reachable (`view.ts`, `opencode#69404`).
+    let headed = |sec: &Section| matches!(sec.heading, Some(SectionHeading::Project { .. } | SectionHeading::Server { .. }));
+    let has_headed_rows = finished.iter().any(|sec| headed(sec) && !sec.rows.is_empty());
+    let sections: Vec<Section> = if has_headed_rows {
+        finished
+            .into_iter()
+            .filter_map(|mut sec| {
+                if !headed(&sec) {
+                    return Some(sec);
+                }
+                if !sec.collapsed && sec.rows.is_empty() {
+                    return None;
+                }
+                if matches!(sec.heading, Some(SectionHeading::Project { .. })) {
+                    sec.more = 0;
+                }
+                Some(sec)
+            })
+            .collect()
+    } else {
+        finished
+    };
+    let total_rows: usize = sections.iter().map(|sec| sec.rows.len()).sum();
+    let mut order = Vec::with_capacity(total_rows);
+    for sec in &sections {
+        for r in &sec.rows {
+            order.push(r.uid().to_owned());
+        }
+    }
     let empty = base_count == 0 && input.drafts.is_empty();
-    let filtered_out = (base_count > 0 || !input.drafts.is_empty()) && shown.is_empty() && sections.iter().all(|s| s.rows.is_empty());
-    ListView { sections, order, empty, filtered_out }
+    ListView { sections, order, empty }
 }
 
-fn finish(item: Spec, input: &ViewInput, settings: &NavigationSettings) -> Section {
+fn finish(
+    item: Spec,
+    input: &ViewInput,
+    settings: &NavigationSettings,
+    requests: &HashMap<usize, FamilyRequest>,
+    status_of: &dyn Fn(usize, &NavSession) -> Status,
+    make_session_row: &dyn Fn(usize, usize, Vec<SubagentMore>) -> Row,
+) -> Section {
     let collapsible = item.heading.is_some();
     let collapsed = collapsible && input.collapsed.contains(&item.id);
-    let total = item.entries.len();
-    let rows: Vec<Row> = if collapsed {
-        item.entries.iter().filter(|e| e.row.selected()).map(|e| e.row.clone()).collect()
-    } else {
-        limited(&item, input, settings)
-    };
-    let rendered: HashSet<&str> = rows.iter().map(Row::key).collect();
-    let hidden: Vec<&Row> = item.entries.iter().map(|e| &e.row).filter(|r| !rendered.contains(r.key())).collect();
-    let hidden_mark = if collapsed {
-        if hidden.iter().any(|r| matches!(r, Row::Session(s) if s.request.is_some())) {
-            Some(HiddenMark::Attention)
-        } else if hidden.iter().any(|r| matches!(r, Row::Session(s) if matches!(s.status, Status::Unread | Status::Failed))) {
-            Some(HiddenMark::Unread)
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-    Section { id: item.id, kind: item.kind, heading: item.heading, collapsed, more: if collapsed { 0 } else { hidden.len() }, rows, total, hidden_mark }
-}
+    let selected_key = input.selected.as_deref();
+    let vhdr_key = format!("nav-vhdr-{}", item.id);
+    let vmore_key = format!("nav-vmore-{}", item.id);
 
-fn limited(item: &Spec, input: &ViewInput, settings: &NavigationSettings) -> Vec<Row> {
-    let extra = input.expanded.get(&item.id).copied().unwrap_or(0);
-    let (count_limit, since_limit) = match item.kind {
-        SectionKind::Group | SectionKind::Main => {
-            let base = match settings.show {
-                ShowCount::N5 => 5,
-                ShowCount::N10 => 10,
-                ShowCount::N30 => 30,
-                ShowCount::Week | ShowCount::All => usize::MAX / 2,
+    match item.entries {
+        SpecEntries::Drafts(drafts) => {
+            let rows: Vec<Row> = if collapsed {
+                drafts.into_iter().filter(|d| d.selected).map(Row::Draft).collect()
+            } else {
+                drafts.into_iter().map(Row::Draft).collect()
             };
-            let since = if extra == 0 && settings.show == ShowCount::Week { input.now.saturating_sub(WEEK_MS) } else { i64::MIN };
-            (base.saturating_add(extra), since)
-        }
-        _ => return item.entries.iter().map(|e| e.row.clone()).collect(),
-    };
-    let parents: HashMap<&str, Option<&str>> = item.entries.iter().map(|e| (e.row.key(), e.parent.as_deref())).collect();
-    let mut keep: HashSet<&str> = HashSet::new();
-    for (idx, e) in item.entries.iter().enumerate() {
-        let fresh = matches!(e.row, Row::Draft(_)) || e.row.activity() >= since_limit;
-        if (idx < count_limit && fresh) || e.row.forced() {
-            let mut cur = Some(e.row.key());
-            while let Some(k) = cur {
-                if !keep.insert(k) {
-                    break;
-                }
-                cur = parents.get(k).copied().flatten().filter(|p| parents.contains_key(p));
+            Section {
+                id: item.id,
+                vhdr_key,
+                vmore_key,
+                kind: item.kind,
+                heading: item.heading,
+                collapsed,
+                more: 0,
+                rows,
+                hidden_mark: None,
+                unread: Vec::new(),
+                read: Vec::new(),
+                running: 0,
             }
         }
-    }
-    item.entries.iter().filter(|e| keep.contains(e.row.key())).map(|e| e.row.clone()).collect()
-}
+        SpecEntries::Sessions(entries) => {
+            let total = entries.len();
+            let mut unread = Vec::new();
+            let mut read = Vec::new();
+            let mut running = 0usize;
+            for e in &entries {
+                let s = &input.sessions[e.idx];
+                match status_of(e.idx, s) {
+                    Status::Unread | Status::Failed => unread.push((s.server.clone(), s.id.clone())),
+                    Status::Idle => read.push((s.server.clone(), s.id.clone())),
+                    Status::Working => running += 1,
+                    Status::Approval | Status::Question => {}
+                }
+            }
+            let is_forced = |idx: usize, s: &NavSession| -> bool {
+                selected_key == Some(s.key.as_str())
+                    || requests.contains_key(&idx)
+                    || status_of(idx, s) == Status::Working
+            };
+            let mut keep = vec![false; total];
+            if collapsed {
+                for (pos, e) in entries.iter().enumerate() {
+                    if selected_key == Some(input.sessions[e.idx].key.as_str()) {
+                        keep[pos] = true;
+                    }
+                }
+            } else if matches!(item.kind, SectionKind::Group | SectionKind::Main) {
+                if let Some(since) = section_since(&item.id, &entries, input, settings, &is_forced) {
+                    for (pos, e) in entries.iter().enumerate() {
+                        let s = &input.sessions[e.idx];
+                        if s.activity >= since || is_forced(e.idx, s) {
+                            let mut cur = Some(pos);
+                            while let Some(p) = cur {
+                                if keep[p] {
+                                    break;
+                                }
+                                keep[p] = true;
+                                cur = entries[p].parent_pos;
+                            }
+                        }
+                    }
+                } else {
+                    keep.fill(true);
+                }
+            } else {
+                keep.fill(true);
+            }
 
-/// Builds a ViewInput from live App state (source.ts).
-pub fn collect_input(s: &App) -> ViewInput {
-    let here = crate::servers::runtime::active(s).clone();
-    let servers: Vec<NavServer> = crate::servers::registry::list(s)
-        .into_iter()
-        .filter(|e| !crate::servers::registry::is_hidden(s, &e.key()))
-        .map(|e| NavServer { key: e.key(), name: crate::servers::registry::label(&e.conn) })
-        .collect();
-    let projects: Vec<NavProject> = s.projects.iter().map(|p| NavProject { server: here.clone(), id: p.id.clone(), name: p.name.clone() }).collect();
-    // Chain the separately loaded archived roots (`inbox_archived()`) so New Navigation's
-    // "Show archived" section stays populated with `archived=false` on `SESSION_INDEX_PATH`.
-    let sessions: Vec<NavSession> = s
-        .sessions
-        .iter()
-        .chain(s.inbox_archived().iter().filter(|a| s.session(&a.id).is_none()))
-        .filter(|info| !crate::view::is_automation(&info.title))
-        .map(|info| {
-            let key = nav_key(&here, &info.id);
-            let uid = crate::tabs::session_uid(&here, &info.id);
-            let st = session_status(s, &here, info);
-            let project = s.project_for_session(info);
-            let project_id = project.map(|p| p.id.clone()).or_else(|| (!info.project.is_empty()).then(|| info.project.clone()));
-            let project_name = project.map(|p| p.name.clone()).unwrap_or_else(|| opencode_kit::path::basename(&info.directory).to_owned());
-            let hidden = crate::session_menu::preferences::hidden(&here, &info.id);
-            let hidden_at = crate::session_menu::preferences::hidden_at(&here, &info.id);
-            let worktree = project
-                .filter(|p| p.directory != info.directory)
-                .map(|_| opencode_kit::path::basename(&info.directory).to_owned());
-            let running_children = s
-                .sessions
-                .iter()
-                .filter(|c| c.parent.as_deref() == Some(info.id.as_str()) && s.running.contains(&c.id))
-                .count();
-            NavSession {
-                key,
-                uid,
-                server: here.clone(),
-                id: info.id.clone(),
-                parent_id: info.parent.clone(),
-                title: info.title.clone(),
-                project_id,
-                project_name,
-                branch: None,
-                worktree,
-                running_children,
-                status: st,
-                request_since: matches!(st, Status::Approval | Status::Question).then_some(info.updated),
-                run_since: (st == Status::Working).then_some(info.updated),
-                activity: s.recent_page.time(info),
-                archived: info.archived.is_some(),
-                hidden,
-                hidden_at,
-            }
-        })
-        .collect();
-    let drafts: Vec<NavDraft> = crate::view::inbox::draft_ids(s)
-        .into_iter()
-        .filter_map(|id| {
-            let t = s.tabs.iter().find(|t| t.is_draft() && t.id == id)?;
-            let preview = s.draft_text(&t.id).unwrap_or_else(|| t!("command.session.new").to_owned());
-            Some(NavDraft {
-                key: format!("draft:{}", t.id),
-                uid: t.uid(),
-                id: t.id.clone(),
-                server: t.server.clone(),
-                project_id: None,
-                preview,
-                updated: *s.now_ms,
-            })
-        })
-        .collect();
-    let mut pin_keys = Vec::new();
-    for item in &pins::state(s).doc.items {
-        match item {
-            PinItem::Session(r) => pin_keys.push(nav_key(&r.server, &r.session_id)),
-            PinItem::Group(g) => {
-                for r in &g.sessions {
-                    pin_keys.push(nav_key(&r.server, &r.session_id));
+            let mut kept_count = 0usize;
+            let mut hidden_attn = false;
+            let mut hidden_unread = false;
+            let mut hidden_working = false;
+            for (pos, e) in entries.iter().enumerate() {
+                if keep[pos] {
+                    kept_count += 1;
+                } else if collapsed {
+                    let st = status_of(e.idx, &input.sessions[e.idx]);
+                    if requests.contains_key(&e.idx) {
+                        hidden_attn = true;
+                    } else if matches!(st, Status::Unread | Status::Failed) {
+                        hidden_unread = true;
+                    } else if st == Status::Working {
+                        hidden_working = true;
+                    }
                 }
             }
+            let hidden_mark = if !collapsed {
+                None
+            } else if hidden_attn {
+                Some(HiddenMark::Attention)
+            } else if hidden_unread {
+                Some(HiddenMark::Unread)
+            } else if hidden_working {
+                Some(HiddenMark::Working)
+            } else {
+                None
+            };
+            let mut rows = Vec::with_capacity(kept_count);
+            for (pos, e) in entries.into_iter().enumerate() {
+                if keep[pos] {
+                    rows.push(make_session_row(e.idx, e.depth, e.more));
+                }
+            }
+            Section {
+                id: item.id,
+                vhdr_key,
+                vmore_key,
+                kind: item.kind,
+                heading: item.heading,
+                collapsed,
+                more: if collapsed { 0 } else { total - kept_count },
+                rows,
+                hidden_mark,
+                unread,
+                read,
+                running,
+            }
         }
-    }
-    let selected = if s.settings_open() {
-        None
-    } else {
-        match &*s.route {
-            Route::Session { server, id } => Some(nav_key(server, id)),
-            Route::Draft(id) => Some(format!("draft:{id}")),
-            Route::Home | Route::Automations => None,
-        }
-    };
-    let nav_state = super::state(s);
-    ViewInput {
-        sessions,
-        drafts,
-        pins: pin_keys,
-        groups: nav_state.groups.doc.clone(),
-        selected,
-        now: *s.now_ms,
-        servers,
-        projects,
-        filters: nav_state.filters.clone(),
-        collapsed: nav_state.collapsed.clone(),
-        expanded: nav_state.expanded.clone(),
     }
 }
 
-fn session_status(s: &App, server: &ServerKey, info: &opencode_kit::model::SessionInfo) -> Status {
-    let (permission, form) = s.family_requests(&info.id);
-    if permission.is_some() {
-        return Status::Approval;
+/// The newest `SUBAGENT_LIMIT` children, plus any that must show, preserving order
+/// (`capChildren`, `packages/app/src/shell/navigation/view.ts`, `opencode#68891`).
+fn cap_children(children: &[usize], must: impl Fn(usize) -> bool) -> Vec<usize> {
+    if children.len() <= SUBAGENT_LIMIT {
+        return children.to_vec();
     }
-    if form.is_some() {
-        return Status::Question;
+    let forced_count = children.iter().copied().filter(|&c| must(c)).count();
+    let mut rest_budget = SUBAGENT_LIMIT.saturating_sub(forced_count);
+    let mut out = Vec::with_capacity(children.len().min(SUBAGENT_LIMIT.max(forced_count)));
+    for &c in children {
+        if must(c) {
+            out.push(c);
+        } else if rest_budget > 0 {
+            rest_budget -= 1;
+            out.push(c);
+        }
     }
-    let muted = crate::session_menu::preferences::muted(server, &info.id);
-    match s.tab_status(&info.id) {
-        Some(TabStatus::Attention) => Status::Approval,
-        Some(TabStatus::Busy) => Status::Working,
-        Some(TabStatus::Failed) if !muted => Status::Failed,
-        Some(TabStatus::Unread) if !muted => Status::Unread,
-        _ => Status::Idle,
-    }
+    out
 }

@@ -13,6 +13,7 @@ fn target(app: &App, href: &str) -> Option<(String, Link)> {
     if browser_policy::is_raw_unc_href(href) {
         return None;
     }
+    let is_code_link = href.starts_with(opencode_ui::style::CODE_LINK);
     let href = href.strip_prefix(opencode_ui::style::CODE_LINK).unwrap_or(href).trim();
     let raw_dir = links::link_directory(app, app.active_session_id()?);
     let pinned = if app.can_reveal_outside() {
@@ -20,6 +21,14 @@ fn target(app: &App, href: &str) -> Option<(String, Link)> {
     } else {
         Some(raw_dir.clone())
     };
+    // Inline code links carry raw paths, not URL-encoded Markdown hrefs: keep literal `#`, `?`,
+    // `%XX`, and POSIX backslashes verbatim for paired-machine paths (`opencode#68381`).
+    if is_code_link {
+        let (path, lines) = crate::files::code_paths::path_line_suffix(href);
+        if opencode_kit::machine_path::is_machine_path(path) {
+            return Some((pinned.unwrap_or(raw_dir), Link::Machine { path: path.to_owned(), lines }));
+        }
+    }
     if is_file_scheme(href) {
         // This form names a file inside the workspace, never a foreign host or a path
         // escaping its root through a symlink. Remote paths use the server's file route.
@@ -77,8 +86,9 @@ pub(crate) fn video(app: &App, href: &str) -> Option<String> {
     let (dir, link) = target(app, href)?;
     let remote = is_remote_session(app);
     match link {
-        Link::Inside { path, .. } if video::is_video(&path) => {
-            if remote {
+        // A machine's file streams through the server as a remote session's does.
+        Link::Inside { path, .. } | Link::Machine { path, .. } if video::is_video(&path) => {
+            if remote || crate::files::data::is_machine_file(&path) {
                 let unsafe_char = path.chars().any(|c| {
                     let n = c as u32;
                     c.is_control()
@@ -125,6 +135,8 @@ fn keep_reply_temp_media(temp: opencode_kit::client::TempMediaFile) -> Option<St
 /// - `Link::Inside`: verifies inside workspace via `video::source` (`verify_within_root` on local
 ///   sessions; ranged URL for unauthenticated remote servers or `Authorization`-header temp download
 ///   for password-protected remote servers — never `auth_token` in a URL).
+/// - `Link::Machine`: a machine's file, streamed or downloaded through the server's machine route
+///   as a remote session's file is.
 /// - `Link::Outside` (local sessions only): verifies via `browser_policy::verify_local_path`
 ///   (fixed drive / `MNT_LOCAL`, no UNC, mapped/`subst`-to-UNC, symlinks/junctions, or autofs;
 ///   regular file only).
@@ -136,8 +148,8 @@ pub(crate) fn load_video(app: &mut App, href: &str) -> Option<String> {
     };
     let remote = is_remote_session(app);
     match link {
-        Link::Inside { path, .. } if video::is_video(&path) => {
-            let src = if remote {
+        Link::Inside { path, .. } | Link::Machine { path, .. } if video::is_video(&path) => {
+            let src = if remote || crate::files::data::is_machine_file(&path) {
                 match app.live_server() {
                     Some(srv) if srv.has_auth() => {
                         #[cfg(not(target_arch = "wasm32"))]
@@ -233,4 +245,69 @@ pub(crate) fn menu(app: &mut App, href: &str, press: PointerPress, tx: &mut Tx) 
         _ => {}
     });
     true
+}
+
+/// Lightweight untracked structural stamp covering every host input read by `poll_files`
+/// visibility checks (`active_session_id`, `side_open`, `active_file_tab`,
+/// `files_tree_shown_session`, `visible_file_tabs`, `live_server`, `session_directory`).
+///
+/// Returns `None` (bypassing the fast path) when a session has stored `file:` tabs alongside an
+/// active non-`file:` dynamic plugin panel whose visibility may depend on composer text or live
+/// plugin predicates.
+pub(crate) fn visibility_stamp(app: &App) -> Option<u64> {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    use rune::Tracked;
+
+    let slots = &app.kernel.slots;
+    if let Some(view_sid) = app.active_session_id()
+        && let Some(side) = slots.try_untracked(&crate::panels::SIDE)
+        && let Some(st) = side.sessions.get(app.panel_root(view_sid))
+    {
+        let tabs = &st.tab_state.tabs;
+        if let Some(act) = tabs.active.as_deref()
+            && !act.starts_with("file:")
+            && tabs.all.iter().any(|k| k.starts_with("file:"))
+            && let Some((plugin, _)) = act.split_once(':')
+            && let Some((_, p)) = Tracked::untracked(&app.plugins).running().find(|(_, p)| p.manifest.id == plugin)
+            && p.half.contribs.borrow().panels.iter().any(|c| c.f("enabled").is_some() || c.f("list").is_some())
+        {
+            return None;
+        }
+    }
+    let side_ver = slots.try_tracked(&crate::panels::SIDE).map_or((0, 0), |t| (Tracked::id(t), Tracked::version(t)));
+    let files_ver = slots.try_tracked(&super::FILES).map_or((0, 0), |t| (Tracked::id(t), Tracked::version(t)));
+    let sess_ver = crate::session_cost::sessions_structural_version(app);
+    let mut h = DefaultHasher::new();
+    [
+        (Tracked::id(&app.route), Tracked::version(&app.route)),
+        (Tracked::id(&app.tabs), Tracked::version(&app.tabs)),
+        side_ver,
+        files_ver,
+        (Tracked::id(&app.workspace_panes.panel_sidebar), Tracked::version(&app.workspace_panes.panel_sidebar)),
+        (Tracked::id(&app.workspace_panes.browser), Tracked::version(&app.workspace_panes.browser)),
+        (Tracked::id(&app.gestures.sidebar_drag), Tracked::version(&app.gestures.sidebar_drag)),
+        (Tracked::id(&app.layout), Tracked::version(&app.layout)),
+        (Tracked::id(&app.plugins), Tracked::version(&app.plugins)),
+        (crate::plugin_host::epoch(), crate::plugin_host::contrib::epoch()),
+        (Tracked::id(&app.source), Tracked::version(&app.source)),
+        sess_ver,
+    ]
+        .hash(&mut h);
+    (
+        (Tracked::id(&app.settings), Tracked::version(&app.settings)),
+        app.checkout.version(),
+        crate::plugin_host::surfaces_version(app),
+        app.plugins.mcp_calls.borrow().len(),
+        opencode_i18n::I18N.locale(),
+        app.narrow(),
+        app.narrow_view(),
+        app.fixture_run.stage.is_some(),
+        !app.fixture_run.fixture.is_null(),
+        app.plugins.panel_width.get().to_bits(),
+        app.plugins.last_sidebar_panel_w.get().to_bits(),
+        slots.try_untracked(&crate::panels::SIDE).map_or(0, |s| s.laid_w.get().to_bits()),
+    )
+        .hash(&mut h);
+    Some(h.finish())
 }

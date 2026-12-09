@@ -27,7 +27,6 @@ pub mod trace;
 pub use boot::start_first_reads;
 pub use saved::{catalog as saved_catalog, gutters as saved_gutters, list as saved_list};
 #[cfg(windows)]
-#[cfg(windows)]
 pub use boot::leave_install_folder;
 #[cfg(windows)]
 pub use boot::warm_gpu_if_asked;
@@ -246,11 +245,9 @@ pub struct Launch {
     pub inbox_wake: Option<rune::Waker>,
     /// Each server's launch, many at once: every server the window has a half of (`servers::runtime`).
     phases: std::collections::HashMap<ServerId, Phase>,
-    /// The restored session whose cached boot-preview messages painted on frame 0 and settle on the
-    /// first live message page (`session::pages` or `session::events::incoming`). Independent of
-    /// per-server `Phase`: set in `Waiting`, preserved across `Probing` and `Offline`, and still
-    /// live in `Connected` until the async first message page lands.
-    pub cold_transcript: Option<crate::restore::ColdTranscript>,
+    /// Sessions currently painted from cached boot-record previews (`session_id -> has_older`),
+    /// cleared per session once its first live server message page merges.
+    pub cold_transcripts: std::collections::HashMap<String, bool>,
     /// The session this window last began reading because its page showed it with nothing reading
     /// its messages (`App::read_shown_session`): asked once while it stays shown, so a failure isn't
     /// retried in a loop (the loading row's Retry asks again). Cleared when the route leaves it or
@@ -502,6 +499,7 @@ pub fn browser_waker(handle: rune::AppHandle<App>) -> rune::Waker {
 
 /// `on_ready`, after the first frame: starts the probe, Beta tab read and first server reads once.
 pub fn ready(s: &mut App, tx: &mut Tx) -> bool {
+    #[cfg(any(target_os = "windows", target_os = "linux"))] image_pages::first_frame();
     if s.live() {
         s.launch.network_change = (*s.waker).clone().and_then(network::subscribe);
         #[cfg(not(target_arch = "wasm32"))]
@@ -756,7 +754,7 @@ fn first_reads(s: &mut App, tx: &mut Tx) -> bool {
     tx.instant();
     let Some(result) = ready.first else {
         step(s, LaunchEvent::Landed { reached, now, health_version: crate::servers::health::version() }, tx);
-        s.launch.cold_transcript = None;
+        s.launch.cold_transcripts.clear();
         crate::windows::peer::leave_server(s);
         s.transcripts.clear();
         s.tabs.clear();
@@ -778,8 +776,10 @@ fn first_reads(s: &mut App, tx: &mut Tx) -> bool {
     match result {
         Ok(first) => {
             s.apply_first(first);
+            crate::reconnect::heard(s);
             rune::marks::mark("server.first_reads");
             step(s, LaunchEvent::Landed { reached, now, health_version: crate::servers::health::version() }, tx);
+            s.poll_sends();
             s.show_outbox();
             s.pump_outbox();
             true

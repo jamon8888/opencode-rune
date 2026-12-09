@@ -3,7 +3,7 @@
 
 use opencode_feature_settings::new_navigation::RowDetails;
 use opencode_feature_settings::row_layout::{FormItem, ItemForm, Lane, RowItem, RowLayout};
-use opencode_i18n::t;
+use opencode_i18n::{plural, t};
 use opencode_ui::focus::FocusExt;
 use opencode_kernel::AppOverlays as _;
 use opencode_ui::palette::{Pal, kit};
@@ -22,7 +22,7 @@ const LANE_HEAD: TextStyle = TextStyle::new(12.0, 500.0).lh(16.0);
 const SUB_META: TextStyle = TextStyle::new(11.0, 440.0).lh(16.0);
 
 pub fn open(s: &mut App, tx: &mut Tx) {
-    let initial = s.settings.new_navigation.row_layout.clone().unwrap_or_default();
+    let initial = s.settings.new_navigation.row_layout.clone().unwrap_or_else(RowLayout::default_custom);
     super::state_mut(s).layout_editor = Some(initial);
     s.on_overlay_opened(OVERLAY_ID, None);
     tx.instant();
@@ -45,46 +45,72 @@ fn save(s: &mut App, tx: &mut Tx) {
     tx.instant();
 }
 
-fn sample_item_el(p: &Pal, item: RowItem, layout: &RowLayout, title: &str, branch: &str, server: Option<&str>, age: &str, subagents: usize) -> Option<El> {
+struct SampleRow<'a> {
+    key: &'static str,
+    title: &'a str,
+    branch: &'a str,
+    server: Option<&'a str>,
+    age: &'a str,
+    subagents: usize,
+    dot: Option<Color>,
+}
+
+fn sample_item_el(s: &App, p: &Pal, item: RowItem, layout: &RowLayout, sample: &SampleRow<'_>) -> Option<El> {
     match item {
-        RowItem::ProjectIcon => Some(el().size(14.0, 14.0).radius(3.0).fill(p.layer2)),
-        RowItem::Title => Some(text(title.to_owned()).font(UI_MED).color(p.text).grow(1.0).shrink().min_w(0.0).truncate()),
-        RowItem::Time => Some(text(age.to_owned()).font(SUB_META).color(p.faint)),
-        RowItem::ProjectName => Some(text("opencode".to_owned()).font(SUB_META).color(p.faint).truncate()),
+        // Match `packages/app/src/shell/navigation/layout-editor.tsx` preview rows (`directory: "/opencode"`).
+        RowItem::Title => Some(text(sample.title.to_owned()).font(UI_MED).color(p.text).grow(1.0).shrink().min_w(0.0).truncate()),
+        RowItem::Time => Some(text(sample.age.to_owned()).font(SUB_META).color(p.faint)),
+        RowItem::ProjectName => match layout.form(FormItem::ProjectName) {
+            ItemForm::Icon => Some(el().key("avatar").size(16.0, 16.0).center().child(crate::icons::badge(s, p, None, "opencode"))),
+            ItemForm::Name => Some(
+                row()
+                    .gap(4.0)
+                    .center_y()
+                    .child(el().key("avatar").size(16.0, 16.0).center().child(crate::icons::badge(s, p, None, "opencode")))
+                    .child(text("opencode".to_owned()).font(SUB_META).color(p.faint).truncate()),
+            ),
+            ItemForm::Text => Some(text("opencode".to_owned()).font(SUB_META).color(p.faint).truncate()),
+        },
         RowItem::Branch => {
             let mut r = row().gap(3.0).center_y().child(icon(&ic::BRANCH, 12.0).color(p.icon_muted));
             if layout.form(FormItem::Branch) == ItemForm::Name {
-                r = r.child(text(branch.to_owned()).font(SUB_META).color(p.faint).truncate());
+                r = r.child(text(sample.branch.to_owned()).font(SUB_META).color(p.faint).truncate());
             }
             Some(r)
         }
-        RowItem::Worktree => Some(text("opencode-sidebar".to_owned()).font(SUB_META).color(p.faint).truncate()),
+        RowItem::Worktree => {
+            let mut r = row().gap(3.0).center_y().child(icon(&ic::OUTLINE_WORKTREE, 12.0).color(p.icon_muted));
+            if layout.form(FormItem::Worktree) == ItemForm::Name {
+                r = r.child(text("opencode-sidebar".to_owned()).font(SUB_META).color(p.faint).truncate());
+            }
+            Some(r)
+        }
         RowItem::Server => {
-            let name = server?;
+            let name = sample.server?;
             let mut r = row().gap(3.0).center_y().child(icon(&ic::SERVER, 12.0).color(p.icon_muted));
             if layout.form(FormItem::Server) == ItemForm::Name {
                 r = r.child(text(name.to_owned()).font(SUB_META).color(p.faint).truncate());
             }
             Some(r)
         }
-        RowItem::Subagents => (subagents > 0).then(|| text(format!("+{subagents}")).font(SUB_META).color(p.faint)),
+        RowItem::Subagents => (sample.subagents > 0).then(|| text(plural!("navigation.running", sample.subagents)).font(SUB_META).color(p.faint)),
     }
 }
 
-fn preview_row(p: &Pal, layout: &RowLayout, key: &'static str, title: &str, branch: &str, server: Option<&str>, age: &str, subagents: usize, dot: Option<Color>) -> El {
-    let mut c = col().key(key).w_full().px(8.0).py(5.0).gap(2.0).radius(6.0);
-    for (idx, lane) in [&layout.line1, &layout.line2].into_iter().enumerate() {
+fn preview_row(s: &App, p: &Pal, layout: &RowLayout, sample: &SampleRow<'_>) -> El {
+    let mut c = col().key(sample.key).w_full().px(8.0).py(5.0).gap(2.0).radius(6.0);
+    for (idx, lane) in [&layout.line1, &layout.line2, &layout.line3].into_iter().enumerate() {
         if lane.is_empty() {
             continue;
         }
         let mut line = row().w_full().gap(6.0).center_y();
         if idx == 0
-            && let Some(col) = dot
+            && let Some(col) = sample.dot
         {
             line = line.child(el().size(6.0, 6.0).radius(3.0).fill(col));
         }
         for &item in lane {
-            if let Some(node) = sample_item_el(p, item, layout, title, branch, server, age, subagents) {
+            if let Some(node) = sample_item_el(s, p, item, layout, sample) {
                 line = line.child(node);
             }
         }
@@ -97,11 +123,12 @@ fn build_item_menu(layout: &RowLayout, item: RowItem) -> Menu {
     let lane = layout.lane_of(item);
     let items = layout.lane(lane);
     let pos = items.iter().position(|&x| x == item).unwrap_or(0);
+    let ordered = lane != Lane::Hidden;
     let mut menu = Menu::new(t!("navigation.layout.itemOptions", item = item.label()))
         .align(Align::Start)
         .min_width(176.0)
-        .item(Item::new("nle:left", t!("navigation.layout.moveLeft")).enabled(pos > 0))
-        .item(Item::new("nle:right", t!("navigation.layout.moveRight")).enabled(pos + 1 < items.len()))
+        .item(Item::new("nle:left", t!("navigation.layout.moveLeft")).enabled(ordered && pos > 0))
+        .item(Item::new("nle:right", t!("navigation.layout.moveRight")).enabled(ordered && pos + 1 < items.len()))
         .separator();
     for target in Lane::ALL {
         if target == lane {
@@ -113,16 +140,17 @@ fn build_item_menu(layout: &RowLayout, item: RowItem) -> Menu {
         let lbl = match target {
             Lane::Line1 => t!("navigation.layout.moveTo.line1"),
             Lane::Line2 => t!("navigation.layout.moveTo.line2"),
+            Lane::Line3 => t!("navigation.layout.moveTo.line3"),
             Lane::Hidden => t!("navigation.layout.moveTo.hidden"),
         };
         menu = menu.item(Item::new(format!("nle:to:{}", target.name()), lbl));
     }
     if let Some(fi) = item.form_item() {
         let cur = layout.form(fi);
-        menu = menu
-            .separator()
-            .item(Item::new("nle:form:icon", t!("navigation.layout.form.icon")).checked(cur == ItemForm::Icon))
-            .item(Item::new("nle:form:name", t!("navigation.layout.form.name")).checked(cur == ItemForm::Name));
+        menu = menu.separator();
+        for &form in fi.allowed_forms() {
+            menu = menu.item(Item::new(format!("nle:form:{}", form.name()), form.label()).checked(cur == form));
+        }
     }
     menu
 }
@@ -134,9 +162,11 @@ fn apply_item_menu(s: &mut App, item: RowItem, picked: &str) {
         "nle:right" => cur.nudge_item(item, 1),
         "nle:to:line1" => cur.move_item(item, Lane::Line1, None),
         "nle:to:line2" => cur.move_item(item, Lane::Line2, None),
+        "nle:to:line3" => cur.move_item(item, Lane::Line3, None),
         "nle:to:hidden" => cur.move_item(item, Lane::Hidden, None),
         "nle:form:icon" => item.form_item().map_or(cur.clone(), |fi| cur.set_form(fi, ItemForm::Icon)),
         "nle:form:name" => item.form_item().map_or(cur.clone(), |fi| cur.set_form(fi, ItemForm::Name)),
+        "nle:form:text" => item.form_item().map_or(cur.clone(), |fi| cur.set_form(fi, ItemForm::Text)),
         _ => cur,
     };
     super::state_mut(s).layout_editor = Some(next);
@@ -219,10 +249,10 @@ pub fn view(s: &App, p: &Pal, cx: &Cx<App>) -> Vec<El> {
         .radius(8.0)
         .border(0.5, p.border_muted)
         .fill(p.bg_deep)
-        .child(preview_row(p, layout, "nle-sample-1", t!("navigation.status.working"), "dev", None, "now", 2, Some(p.accent)))
-        .child(preview_row(p, layout, "nle-sample-2", t!("navigation.status.approval"), "sidebar-tests", None, "2m", 0, Some(p.v1_icon_warning)))
-        .child(preview_row(p, layout, "nle-sample-3", t!("navigation.status.unread"), "dev", Some("devbox"), "14m", 0, Some(p.bg_accent)))
-        .child(preview_row(p, layout, "nle-sample-4", t!("navigation.status.failed"), "redirects", None, "3h", 0, Some(p.danger)));
+        .child(preview_row(s, p, layout, &SampleRow { key: "nle-sample-1", title: t!("navigation.status.working"), branch: "dev", server: None, age: "now", subagents: 2, dot: Some(p.accent) }))
+        .child(preview_row(s, p, layout, &SampleRow { key: "nle-sample-2", title: t!("navigation.status.approval"), branch: "sidebar-tests", server: None, age: "2m", subagents: 0, dot: Some(p.v1_icon_warning) }))
+        .child(preview_row(s, p, layout, &SampleRow { key: "nle-sample-3", title: t!("navigation.status.unread"), branch: "dev", server: Some("devbox"), age: "14m", subagents: 0, dot: Some(p.bg_accent) }))
+        .child(preview_row(s, p, layout, &SampleRow { key: "nle-sample-4", title: t!("navigation.status.failed"), branch: "redirects", server: None, age: "3h", subagents: 0, dot: Some(p.danger) }));
 
     let mut lanes = col().w_full().gap(12.0);
     for lane in Lane::ALL {
@@ -243,27 +273,29 @@ pub fn view(s: &App, p: &Pal, cx: &Cx<App>) -> Vec<El> {
         col().w_full().px(20.0).pb(16.0).gap(16.0).child(preview).child(lanes),
     );
 
-    let reset_btn = row()
-        .key("nle-reset")
-        .role("button")
-        .label_static(t!("navigation.layout.reset"))
-        .h(28.0)
-        .px(10.0)
-        .radius(6.0)
-        .center()
-        .hover(if is_default { Color::TRANSPARENT } else { p.hover })
-        .focus_inset(p)
-        .on_press_tx(move |s: &mut App, tx: &mut Tx| {
-            if !is_default {
+    let reset_btn = (!is_default).then(|| {
+        row()
+            .key("nle-reset")
+            .role("button")
+            .label_static(t!("navigation.layout.reset"))
+            .h(28.0)
+            .px(10.0)
+            .gap(6.0)
+            .radius(6.0)
+            .center_y()
+            .hover(p.hover)
+            .focus_inset(p)
+            .on_press(|s: &mut App, tx: &mut Tx| {
                 tx.instant();
                 super::state_mut(s).layout_editor = Some(RowLayout::default());
-            }
-        })
-        .child(text(t!("navigation.layout.reset")).font(UI).color(if is_default { p.faint } else { p.muted }));
+            })
+            .child(icon(&ic::RESET, 14.0).color(p.icon_muted))
+            .child(text(t!("navigation.layout.reset")).font(UI).color(p.muted))
+    });
 
-    let k = kit(p);
-    let cancel_btn = button(t!("common.cancel"), ButtonVariant::Ghost).on_press_tx(close).build(k).key("nle-cancel");
-    let done_btn = button(t!("navigation.layout.done"), ButtonVariant::Submit).on_press_tx(save).build(k).key("nle-done");
+    let k = &kit(p);
+    let cancel_btn = button(t!("common.cancel"), ButtonVariant::Ghost).on_press(close).build(k).key("nle-cancel");
+    let done_btn = button(t!("navigation.layout.done"), ButtonVariant::Submit).on_press(save).build(k).key("nle-done");
     let footer = row()
         .w_full()
         .px(20.0)
@@ -271,7 +303,7 @@ pub fn view(s: &App, p: &Pal, cx: &Cx<App>) -> Vec<El> {
         .gap(8.0)
         .center_y()
         .border_sides([0.5, 0.0, 0.0, 0.0], p.border_muted)
-        .child(reset_btn)
+        .children(reset_btn)
         .child(spacer())
         .child(cancel_btn)
         .child(done_btn);

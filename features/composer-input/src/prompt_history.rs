@@ -6,7 +6,6 @@
 
 use opencode_platform::storage;
 use rune::{TextEdit, Waker};
-use serde_json::Value;
 
 pub use opencode_platform::storage::DocLookup;
 pub use session_view::composer::history::Entry;
@@ -46,6 +45,12 @@ impl PromptHistory {
         h
     }
 
+    /// Whether saved prompt history is still waiting to be hydrated from storage.
+    #[inline]
+    pub fn needs_hydrate(&self) -> bool {
+        matches!(self.phase, Phase::Waiting { .. })
+    }
+
     /// Takes the saved lists once the storage has them in memory, the prompts sent since launch on
     /// top; the first time they aren't, asks for them (`waker` runs once they're in).
     pub fn hydrate(&mut self, waker: Option<Waker>) {
@@ -53,9 +58,9 @@ impl PromptHistory {
         if !storage::is_ready() {
             return;
         }
-        let v: Value = match storage::doc(PROMPT_HISTORY_DOCUMENT) {
-            DocLookup::Ready(Some(text)) => serde_json::from_str(&text).unwrap_or_default(),
-            DocLookup::Ready(None) => Value::Null,
+        let (inner, trimmed) = match storage::doc(PROMPT_HISTORY_DOCUMENT) {
+            DocLookup::Ready(Some(text)) => Inner::from_json_str(&text),
+            DocLookup::Ready(None) => (Inner::default(), false),
             DocLookup::Pending => {
                 if !*asked
                     && let Some(w) = waker
@@ -67,8 +72,8 @@ impl PromptHistory {
             }
         };
         let Phase::Waiting { sent, .. } = std::mem::replace(&mut self.phase, Phase::Read) else { return };
-        self.inner = Inner::from_json(&v);
-        let changed = sent.into_iter().fold(false, |changed, (entry, shell)| self.inner.add(entry, shell) | changed);
+        self.inner = inner;
+        let changed = sent.into_iter().fold(trimmed, |changed, (entry, shell)| self.inner.add(entry, shell) | changed);
         if changed {
             self.save();
         }
@@ -112,6 +117,6 @@ impl PromptHistory {
     }
 
     fn save(&self) {
-        storage::set_doc(PROMPT_HISTORY_DOCUMENT, Some(self.inner.to_json().to_string()));
+        storage::set_doc(PROMPT_HISTORY_DOCUMENT, Some(self.inner.to_json_string()));
     }
 }

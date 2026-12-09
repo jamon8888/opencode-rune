@@ -6,7 +6,7 @@
 /// commits a page only as blocks are carved from it. Every thread that allocates holds such pages
 /// for its size classes, mostly untouched: on Home this is 60-75 MB of commit charge that is never
 /// written (private bytes ~205 MB to ~145 MB, the private working set unchanged).
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), not(any(target_os = "windows", target_os = "macos"))))]
 #[allow(unsafe_code)]
 fn commit_pages_on_demand() {
     unsafe extern "C" {
@@ -14,23 +14,46 @@ fn commit_pages_on_demand() {
         fn mi_option_set(option: std::ffi::c_int, value: std::ffi::c_long);
     }
     // Verified against vendor/libmimalloc-sys/c_src/mimalloc/v3/include/mimalloc.h (3.3):
-    //   15 = mi_option_purge_delay (default 1000 ms -> 250 ms for faster OS decommit)
-    //   35 = mi_option_page_reclaim_on_free (1 = allow cross-thread reclaim of abandoned pages)
-    //   40 = mi_option_page_commit_on_demand (1 = commit pages in 16 KiB steps on demand)
+    //   15 = mi_option_purge_delay (line 455; default 1000 ms -> 250 ms for faster OS decommit)
+    //   40 = mi_option_page_commit_on_demand (line 480; 1 = commit pages in 16 KiB steps on demand)
+    // Leave `mi_option_arena_max_object_size` (45, line 485) at its default on Linux where OS
+    // granularity (4/16 KiB) < 64 KiB alignment climbs `_mi_os_get_aligned_hint` monotonically up
+    // to 30 TiB and allocates permanent 64 KiB `page-map` submaps (v3/src/page-map.c:321-355).
+    // Leave `mi_option_page_reclaim_on_free` (35, line 475) at its upstream default of 0: empty
+    // abandoned pages are still freed unconditionally in `v3/src/free.c:382`, while setting it to 1
+    // eagerly pulls up to 32 partially-live foreign worker pages per small/medium size class into the
+    // freeing UI thread's active queue (`v3/src/free.c:334-352`), spraying long-lived UI objects across
+    // them (+42.2 MB rest / +50.5 MB active Private WS in cross-thread churn A/B, +13% alloc time).
+    // `mi_option_arena_purge_mult` (line 464) already defaults to 1 in v3/src/options.c:149.
     // Guarded on mimalloc 3.3 so a later version with renumbered options is never misconfigured.
     // SAFETY: plain calls into the linked mimalloc before worker threads spin up.
     unsafe {
         if mi_version() / 100 == 303 {
             mi_option_set(15, 250);
-            mi_option_set(35, 1);
             mi_option_set(40, 1);
         }
     }
+    // Drain long-lived worker thread heaps before they park idle so temporary JSON/HTTP/SQLite/
+    // SSE/diff buffers return to mimalloc arenas and the OS without adding unsafe FFI to library
+    // crates. `rune::task::on_idle` covers every shared task-pool worker (including retiring burst
+    // workers), `rune::task::serve` / `queue` thread (`opencode-fetch`, `opencode-write`,
+    // `bg-drop`, `project-icons`, `desktop-rune-mcp-router`, `files-trace`), and app-owned
+    // worker loops that invoke `rune::task::idle()`.
+    rune::task::on_idle(collect_thread_heap);
+    opencode_plugin_runtime::tasks::configure_on_idle(collect_thread_heap);
 }
 
-/// Collects the calling thread's mimalloc heap and purges freed arena slices back to the OS.
-/// Long-lived worker threads call this before parking so cross-thread frees don't stay pinned.
-#[cfg(not(target_arch = "wasm32"))]
+/// No-op on Windows and macOS: `std::alloc::System` runs on `SegmentHeap` (Windows, via
+/// `apps/desktop/assets/windows/app.manifest`, #2685) or `libmalloc` / `xzone_malloc` (macOS),
+/// both of which commit and scavenge OS pages automatically across threads.
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+fn commit_pages_on_demand() {}
+
+/// Collects the calling thread's mimalloc heap (`mi_collect(true)`, including full-page
+/// cross-thread frees and retired pages) and purges free arena slices back to the OS on Linux.
+/// Called by long-lived worker threads before parking, on tab close, and by active 30-second
+/// sweeps on heap drops or periodic overhead intervals.
+#[cfg(all(not(target_arch = "wasm32"), not(any(target_os = "windows", target_os = "macos"))))]
 #[allow(unsafe_code)]
 pub(crate) fn collect_thread_heap() {
     unsafe extern "C" {
@@ -40,19 +63,64 @@ pub(crate) fn collect_thread_heap() {
     unsafe { mi_collect(true) }
 }
 
-/// `App::rest`: mimalloc collects this thread's heap and purges every free page now; on Windows
-/// the process heap compacts too. (On Linux/glibc, Rune's own rest trim reclaims C-library arenas
-/// off the UI thread via `App::trim_c_heap_at_rest(true)`.)
-#[cfg(not(target_arch = "wasm32"))]
+/// No-op on Windows (`SegmentHeap`) and macOS (`libmalloc` / `xzone_malloc`): both scavenge
+/// freed OS pages automatically across threads without per-thread collection.
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+pub(crate) fn collect_thread_heap() {}
+
+/// Non-forced mimalloc thread-heap collection (`mi_collect(false)`) for active periodic sweeps
+/// on Linux: reclaims abandoned segments without synchronously purging OS pages.
+#[cfg(all(not(target_arch = "wasm32"), not(any(target_os = "windows", target_os = "macos"))))]
 #[allow(unsafe_code)]
+pub(crate) fn purge_free_pages_soft() {
+    unsafe extern "C" {
+        fn mi_collect(force: bool);
+    }
+    // SAFETY: a plain call into the linked mimalloc for the calling thread's theap.
+    unsafe { mi_collect(false) }
+}
+
+/// No-op on Windows (`SegmentHeap`) and macOS (`libmalloc` / `xzone_malloc`): both scavenge
+/// during active streaming (Windows `HeapOptimizeResources` and `HeapCompact` stay strictly on
+/// all-windows-idle `on_rest`).
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+pub(crate) fn purge_free_pages_soft() {}
+
+/// `App::rest`: on Linux, mimalloc collects this thread's heap and purges every free page now; on
+/// Windows, `HeapSetInformation(NULL, HeapOptimizeResources, ...)` trims front-end allocation
+/// caches on eligible process heaps before `HeapCompact(GetProcessHeap(), 0)` compacts the
+/// process heap (coalescing any subsegments just flushed back to the backend across Rust
+/// allocations plus UI Automation, COM, and the D3D runtime). Omitted on macOS where `libmalloc` /
+/// `xzone_malloc` auto-scavenges 16 KiB magazines without risking `malloc_zone_pressure_relief`
+/// stalls across animating sibling windows or Metal zones. (On Linux/glibc, Rune's own rest trim
+/// reclaims C-library arenas off the UI thread via `App::trim_c_heap_at_rest(true)`.)
+#[cfg(all(not(target_arch = "wasm32"), not(target_os = "macos")))]
 pub(crate) fn purge_free_pages() {
     collect_thread_heap();
-    // The process heap (UI Automation, COM, the D3D runtime and driver) keeps freed pages
-    // committed; compacting it gives its large free blocks back.
     #[cfg(windows)]
-    // SAFETY: the process heap lives as long as the process; HeapCompact takes its lock.
+    #[allow(unsafe_code)]
+    // SAFETY: a null handle with `HeapOptimizeResources` is the documented form to trim front-end
+    // allocation caches on eligible heaps in the process; `info` is initialized with
+    // `HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION` and its exact byte size. The process heap lives as
+    // long as the process and `HeapCompact` takes its lock.
     unsafe {
-        windows_sys::Win32::System::Memory::HeapCompact(windows_sys::Win32::System::Memory::GetProcessHeap(), 0);
+        use windows_sys::Win32::System::Memory::{
+            GetProcessHeap, HeapCompact, HeapOptimizeResources, HeapSetInformation,
+        };
+        use windows_sys::Win32::System::SystemServices::{
+            HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION, HEAP_OPTIMIZE_RESOURCES_INFORMATION,
+        };
+        let info = HEAP_OPTIMIZE_RESOURCES_INFORMATION {
+            Version: HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION,
+            Flags: 0,
+        };
+        let _ = HeapSetInformation(
+            std::ptr::null_mut(),
+            HeapOptimizeResources,
+            std::ptr::from_ref(&info).cast(),
+            std::mem::size_of::<HEAP_OPTIMIZE_RESOURCES_INFORMATION>(),
+        );
+        HeapCompact(GetProcessHeap(), 0);
     }
 }
 
@@ -97,6 +165,10 @@ use rune::AppSpec;
 
 pub use app::{App, Source, TabStatus};
 pub(crate) use app::{FIXTURE, arg, attended, auto_focus_composer, flag, harness_writes, headless, realtime};
+
+#[cfg(feature = "frame-profile")]
+#[path = "shell/diag/tab_profile.rs"]
+mod tab_profile;
 pub use shell::nav::route::Route;
 pub use shell::panels;
 pub use surfaces::automations;
@@ -225,7 +297,7 @@ pub(crate) fn rune_app(spec: AppSpec<App>) -> rune::App<App> {
     // Office pages draw their Vello scenes into effect slots, and the new-session Easter egg its
     // pins and lodger; a window without one draws as Rune's default frame does.
     let app = app.compositor(compositor::AppCompositor::default());
-    menubar::install(
+    let app = menubar::install(
         app
             .gpu_backend(rune::GpuBackend::Metal)
             // Windows: opt into Rune's drag-only synchronized resize path so top/left-edge drags
@@ -236,23 +308,31 @@ pub(crate) fn rune_app(spec: AppSpec<App>) -> rune::App<App> {
             .resize_sync(rune::ResizeSync::On)
             .playground(stories::playground())
             .on_ime(|s, ime, _| s.panels_ime(ime))
+            // On platforms without native pop-up menus (Linux), render Rune's text-field,
+            // selection, link, and pop-up menus with the app's themed drawn popup menu.
+            .on_popup_menu(popup::on_rune_popup_menu)
             .on_open_url(deep_links::open)
+            // A sleep stops the window's clock but not the wall's: snoozed tabs re-check on wake.
+            .on_power(tabs::snooze::on_power)
             // The page's server's copy of the session data moves into the window whose turn it is.
             .turn_scope(servers::runtime::enter, servers::runtime::leave)
             .on_modifiers(view::home_modifiers)
             .on_visibility(visibility)
+            .on_placement(App::on_window_placement)
             // Tab reaches every control on a Mac whatever its Keyboard navigation setting says,
             // as official's page does in Chromium: with the setting off (macOS's default), shipped
             // 2.2.7 Tabs through Home, Search sessions, New session, a reply's buttons and the
             // prompt, where AppKit's rule left only the prompt and the tab strip.
             .tab_visits_controls(true)
-            // The timeline's jump-to-latest button and the composer's drop zone blur what is behind
-            // them: the app's only effect. Rune compiles that pipeline on a low-priority thread once
-            // the window rests (opt-in since rune#2006, per effect since rune#2011), so the button's
-            // first showing in a scroll does not wait for the GPU driver (about 80 to 100 ms on a
-            // cold shader cache). Nothing else is named: no layer blur, no blend is compiled ahead.
+            // The composer's file-drag drop zone blurs what is behind it (the app's only
+            // `backdrop_blur` surface; jump-to-latest uses its 92% `p.frost` tint directly to keep
+            // macOS AFBC active). Rune compiles that pipeline on a low-priority thread once the
+            // window rests (opt-in since rune#2006, per effect since rune#2011), so the first drag
+            // does not wait for the GPU driver (~80-100 ms cold).
             // On Linux/glibc, C libraries (Mesa/Vulkan, GLib/GIO, fontconfig) still allocate via
-            // glibc while Rust uses mimalloc; opt in to Rune's rest-only off-UI-thread malloc_trim.
+            // glibc while Rust uses mimalloc; opt in to Rune's off-UI-thread malloc_trim, which
+            // runs both on `App::on_rest` and every 30 s of sustained active drawing via
+            // `RestEffect::TrimUnused`.
             .trim_c_heap_at_rest(true)
             .prewarm_effects(rune::PrewarmEffects::BACKDROP_BLUR)
             .titlebar(rune::Titlebar::new(view::TITLEBAR_H))
@@ -261,17 +341,14 @@ pub(crate) fn rune_app(spec: AppSpec<App>) -> rune::App<App> {
                 traffic_lights: Some((20.0, 25.0)),
                 drag_regions: true,
             }),
-    )
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-thread_local! {
-    /// The launch's frame diagnostics, for `quit_last` to drain.
-    static QUIT_DIAGNOSTICS: std::cell::RefCell<Option<diagnostics::Diagnostics>> = const { std::cell::RefCell::new(None) };
+    );
+    #[cfg(not(target_arch = "wasm32"))]
+    let app = app.on_active_trim(App::active_trim);
+    app
 }
 
 /// The windows' last step on the way out (`rune::fast_exit`), on the UI thread once every window's
-/// quit hook ran: the database's last write, the diagnostics' queue, an install-on-quit's helper
+/// quit hook ran: the database's last write, an install-on-quit's helper
 /// (it must exist before this process ends), the launch trace, then a training build's profile.
 /// Rune's fast exit raises every thread to normal priority before the process ends itself, so an
 /// idle one can't hold it.
@@ -306,8 +383,6 @@ fn quit_last() {
     if !updater::installs_on_quit() {
         rune::release_instance();
     }
-    QUIT_DIAGNOSTICS.with(|d| if let Some(d) = d.borrow_mut().take() { d.shutdown() });
-    rune::marks::mark("diagnostics.stopped");
     // The engine's download had the storage's flush to stop in. What it writes is closed before
     // the process ends: left open, the process's own teardown closes it, with Defender's scan of a
     // half-written DLL inside that close (seconds before an update's helper sees the app gone).
@@ -321,6 +396,9 @@ fn quit_last() {
 /// Runs the native desktop application entrypoint.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn run_native() {
+    // Configure mimalloc on Linux before any `run_native` helper allocates on the main thread so
+    // initial small pages commit in 16 KiB steps on demand (no-op on Windows/macOS system heaps).
+    commit_pages_on_demand();
     // Before anything is started: what this process starts doesn't inherit the installer's layer.
     #[cfg(windows)]
     launch::compat_layer::shed();
@@ -330,7 +408,6 @@ pub fn run_native() {
     // The setup's run of a new install: the GPU's cache is made and nothing else starts.
     #[cfg(windows)]
     launch::warm_gpu_if_asked();
-    commit_pages_on_demand();
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     shell::memory_reclaim::bound_glibc_arenas();
     #[cfg(feature = "alloc-sites")]
@@ -379,6 +456,11 @@ pub fn run_native() {
         return launch::trace::finish(0);
     }
     storage::claimed();
+    #[cfg(feature = "frame-profile")]
+    if flag("--profile-tabs") {
+        tab_profile::run();
+        return;
+    }
     // Start/discover the local OpenCode background service (`servers::sidecar`, official
     // `BackgroundService`) and ask for the first reads now (`launch::head_start`).
     if !headless() && !drive {
@@ -394,7 +476,7 @@ pub fn run_native() {
         .name("theme-warm".into())
         .spawn(|| {
             for dark in [true, false] {
-                session_view::palette::kit(session_view::palette::pal(dark));
+                session_view::palette::kit(&session_view::palette::pal(dark));
             }
         })
         .ok();
@@ -435,16 +517,14 @@ pub fn run_native() {
     // instead of falling back asynchronously. No-op on macOS and Windows.
     telemetry::startup("launch.fonts", rune::text::prewarm_system_fonts);
     telemetry::startup("launch.icon", launch::apply_app_icon);
-    let diagnostics = diagnostics::Diagnostics::default();
     if !headless() {
         launch::defer();
         rune::marks::mark("windows.launch");
         // Quitting ends the process right after `quit_last`: no window, GPU device or allocation
         // is torn down (on Windows that was the graphics drivers' detach, hundreds of ms).
-        QUIT_DIAGNOSTICS.with(|d| *d.borrow_mut() = Some(diagnostics.clone()));
         rune::fast_exit(quit_last);
         // Every window saved at the last quit, each with its own tabs (`windows`).
-        windows::launch(diagnostics);
+        windows::launch();
         quit_last();
         return;
     }
@@ -453,10 +533,17 @@ pub fn run_native() {
     if harness_writes() && realtime() {
         launch::defer();
     }
-    let app = rune_app(AppSpec { families: appearance::launch_families(), ..spec(App::new) });
+    let perf_handle = crate::shell::perf::WindowHandle::new();
+    let perf_init = perf_handle.clone();
+    let perf_obs = perf_handle.clone();
+    let app = rune_app(AppSpec { families: appearance::launch_families(), ..spec(App::new) })
+        .init(move || {
+            let mut s = App::new();
+            crate::shell::perf::install(&mut s, perf_init);
+            s
+        });
     let handle = app.handle();
     let mut motion_log = motion_log::Log::default();
-    let (encoded, drawn) = (diagnostics.clone(), diagnostics.clone());
     let display_hz = std::rc::Rc::new(std::cell::Cell::new(None::<f64>));
     let display_hz_enc = display_hz.clone();
     let app = app
@@ -470,9 +557,9 @@ pub fn run_native() {
                 launch::ready(s, tx)
             });
         })
+        .on_frame_observation_when(perf_handle.gate(), move |ev| perf_obs.observe(ev))
         .on_frame_encoded(move |f| {
             if let Some(hz) = f.refresh_hz() { display_hz_enc.set(Some(hz)); }
-            encoded.encoded(f);
             telemetry::encoded(f);
             files::trace::frame(f);
         })
@@ -481,7 +568,6 @@ pub fn run_native() {
                 rt.state.set_display_hz(hz);
                 rt.state.workspace_panes.browser.host.set_display_hz(hz);
             }
-            drawn.drawn(rt);
             if let Some(frame) = telemetry::last_frame() { telemetry::drawn(rt.state.painted_session(), frame); }
             motion_log.frame(rt);
         })
@@ -498,7 +584,6 @@ pub fn run_native() {
     app.run();
     plugin_host::finish_app_quit();
     storage::close();
-    diagnostics.shutdown();
     // A headless run's marks too (`--launch-trace`): the harness's realtime probes, such as the
     // browser engine's timing.
     launch::trace::finish(1);
@@ -536,6 +621,21 @@ pub mod web_api {
 
     pub fn rune_app(spec: AppSpec<App>) -> rune::App<App> {
         crate::rune_app(spec)
+    }
+
+    pub fn attach_perf(
+        app: rune::App<App>,
+        init: impl FnOnce() -> App + 'static,
+    ) -> rune::App<App> {
+        let perf = crate::shell::perf::WindowHandle::new();
+        let perf_init = perf.clone();
+        let perf_obs = perf.clone();
+        app.init(move || {
+            let mut s = init();
+            crate::shell::perf::install(&mut s, perf_init);
+            s
+        })
+        .on_frame_observation_when(perf.gate(), move |ev| perf_obs.observe(ev))
     }
 
     pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {

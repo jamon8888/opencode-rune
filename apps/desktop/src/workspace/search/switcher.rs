@@ -17,6 +17,21 @@ use crate::{App, Route, Source};
 
 pub(crate) static SWITCHER: Slot<Switcher> = Slot::new();
 
+/// Whether any session-search surface in this window is open or active (untracked read for quiet
+/// periodic memory maintenance; mirrors `search_index::is_wanted`).
+pub(crate) fn is_search_open(s: &App) -> bool {
+    let palette = s
+        .kernel
+        .slots
+        .try_untracked(&SWITCHER)
+        .is_some_and(|sw| sw.is_open() && sw.mode != SwitcherMode::Commands);
+    let home = matches!(rune::Tracked::untracked(&s.route), Route::Home) && {
+        let search = rune::Tracked::untracked(&s.search);
+        search.focused || !search.text.is_empty()
+    };
+    palette || home
+}
+
 impl SwitcherHost for App {
     fn switcher(&self) -> &Switcher {
         self.kernel.slots.get(&SWITCHER)
@@ -62,7 +77,7 @@ impl SwitcherHost for App {
         (App::used_projects(self), App::other_projects(self))
     }
 
-    fn sessions_version(&self) -> (u32, u64) {
+    fn sessions_version(&self) -> (u64, u64) {
         (
             rune::Tracked::id(&self.sessions),
             rune::Tracked::version(&self.sessions)
@@ -70,7 +85,7 @@ impl SwitcherHost for App {
         )
     }
 
-    fn projects_version(&self) -> (u32, u64) {
+    fn projects_version(&self) -> (u64, u64) {
         (rune::Tracked::id(&self.projects), rune::Tracked::version(&self.projects))
     }
 
@@ -146,9 +161,9 @@ impl SwitcherHost for App {
                     Source::Fixture => None,
                 };
                 let known: Vec<SessionInfo> = s.sessions.iter().filter(|i| i.parent.is_none()).cloned().collect();
-                let indexed: std::collections::HashMap<String, (i64, i64)> = known
+                let indexed: std::collections::HashMap<std::sync::Arc<str>, (i64, i64)> = known
                     .iter()
-                    .map(|i| (i.id.clone(), (s.recent_page.active_ms(i), i.idle.unwrap_or(0))))
+                    .map(|i| (i.id.clone_arc(), (s.recent_page.active_ms(i), i.idle.unwrap_or(0))))
                     .collect();
                 let used: Vec<Project> = s.used_projects().into_iter().cloned().collect();
                 let other: Vec<Project> = s.other_projects().into_iter().cloned().collect();
@@ -172,6 +187,23 @@ impl SwitcherHost for App {
 
     fn unarchive_session_locally(&mut self, id: &str) {
         App::unarchive_session_locally(self, id);
+    }
+
+    fn unarchive_row(&mut self, server: &ServerKey, id: &str) -> bool {
+        // A session the window never listed (the server found it, or another server's list has
+        // it) is listed first, archived, so its move has somewhere to come back to.
+        let seed = self.switcher().known_session(server, id).cloned();
+        crate::servers::runtime::with_server(self, server, |s| {
+            if s.session(id).is_none()
+                && !s.inbox_archived().iter().any(|a| a.id == id)
+                && let Some(info) = seed
+            {
+                s.sessions.push(info);
+            }
+            s.session_search.invalidate();
+            s.unarchive_session_sent(id)
+        })
+        .unwrap_or(false)
     }
 
     fn palette_commands(&self) -> Vec<PaletteCommand> {
@@ -449,6 +481,15 @@ impl Feature<App> for SwitcherFeature {
             )
             .bind_id(Bind::SessionSearch.id()),
         );
+        // Beyond Desktop, which shows archived sessions only typed into a session search or in
+        // the Inbox's Archived section: the archived ones alone, newest first, each restored as
+        // it's picked (`SwitcherMode::Archived`).
+        builder.add_command(CommandEntry::<App>::from_key(
+            crate::switcher::ARCHIVED_SEARCH_ID,
+            opencode_i18n::key!("rune.command.session.archived"),
+            crate::commands::order::SESSIONS_ARCHIVED,
+            |s, tx| s.open_archived_search(tx),
+        ));
         // `quick.open` (`titlebar.tsx`): the session search with recent projects ahead.
         builder.add_command(
             CommandEntry::<App>::from_key(
@@ -485,7 +526,7 @@ impl Feature<App> for SwitcherFeature {
             OverlayRegistration::<App>::new(OVERLAY_ID)
                 .with_render(crate::overlays::layer::SWITCHER, |s, cx| {
                     if s.kernel.slots.get(&SWITCHER).is_open() {
-                        let p = crate::palette::pal(s.dark(cx));
+                        let p = &crate::palette::pal(s.dark(cx));
                         view(s, p, cx).into()
                     } else {
                         Vec::new()
@@ -501,7 +542,7 @@ impl Feature<App> for SwitcherFeature {
             OverlayRegistration::<App>::new(PROJECT_OVERLAY_ID)
                 .with_render(crate::overlays::layer::SWITCHER, |s, cx| {
                     if s.kernel.slots.get(&crate::project_switcher::PROJECT_SWITCHER).is_open() {
-                        let p = crate::palette::pal(s.dark(cx));
+                        let p = &crate::palette::pal(s.dark(cx));
                         project::view(s, p, cx).into()
                     } else {
                         Vec::new()

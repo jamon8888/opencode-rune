@@ -3,24 +3,40 @@
 //! (`windows::peer`, `events`).
 
 use opencode_kit::client::{Incoming, Ticket, TicketKind};
-use opencode_kit::model::{Pending, SessionInfo, Transcript};
-use rune::Tx;
+use opencode_kit::model::{Pending, SessionInfo};
+use rune::{Tracked, Tx};
 
 use crate::{App, Route, attachments, fork, permission, reconnect, status_toast, stop, windows};
 
 /// Takes what came in since the last poll. A delivered prompt has no entrance: no snapshot of
 /// the old transcript or queues is needed to render the new state.
 pub(crate) fn poll(s: &mut App, tx: &mut Tx) -> bool {
+    const MAX_REPLIES: usize = 32;
+    const REPLY_SLICE: std::time::Duration = std::time::Duration::from_millis(4);
     let mut changed = false;
-    let replies: Vec<Incoming> = s.inbox.as_ref().map(|inbox| inbox.try_iter().collect()).unwrap_or_default();
-    if !replies.is_empty() {
-        // A reply only this window heard changes the data its server's windows share.
-        windows::peer::touch(s);
-    }
-    for m in replies {
+    let bounded = !crate::headless() || crate::harness_writes();
+    let started = rune::time::Instant::now();
+    let mut replied = 0usize;
+    let mut touched = false;
+    let mut has_more = false;
+    loop {
+        if bounded && (replied >= MAX_REPLIES || (replied >= 1 && started.elapsed() >= REPLY_SLICE)) {
+            has_more = true;
+            break;
+        }
+        let Some(m) = s.inbox.as_ref().and_then(|inbox| inbox.try_recv().ok()) else { break };
+        if !touched {
+            // A reply only this window heard changes the data its server's windows share.
+            windows::peer::touch(s);
+            touched = true;
+        }
         changed |= reply(s, m, tx);
+        replied += 1;
     }
-    let heard = windows::peer::heard(s);
+    let (heard, more_heard) = windows::peer::heard(s);
+    if has_more || more_heard {
+        tx.wake_after(std::time::Duration::ZERO);
+    }
     for h in heard {
         let is_status = matches!(
             &*h,
@@ -61,6 +77,11 @@ pub(crate) fn poll(s: &mut App, tx: &mut Tx) -> bool {
                     crate::session_menu::unread::set(s, &server, id, false);
                     crate::session_menu::preferences::forget(s, &server, id);
                     crate::pickers::saved::forget(s, id);
+                    let ids: Vec<String> = std::iter::once(id.to_owned()).chain(e.done.deleted.iter().cloned()).collect();
+                    for del in &ids {
+                        crate::panels::width::forget_session_compact(s, del);
+                    }
+                    crate::tabs::snooze::forget(s, &server, &ids);
                     moved = s.on_server_inbox_removed(&server, id, &e.done.deleted, false, tx);
                 } else if e.ty == "session.archived" && let Some(id) = e.data["sessionID"].as_str() {
                     let server = crate::servers::runtime::active(s).clone();
@@ -68,6 +89,12 @@ pub(crate) fn poll(s: &mut App, tx: &mut Tx) -> bool {
                 }
                 if let Some(open_id) = open_deleted && !moved && s.route == Route::here(open_id.clone()) {
                     crate::session_state::missing(s, &open_id, tx);
+                }
+                // A session deleted or archived elsewhere leaves the sidebar on its springs, as an
+                // archive here does (`tabs::strip_motion`), unless its page was showing: that
+                // page changes, and lands at once.
+                if matches!(e.ty.as_str(), "session.deleted" | "session.archived") && !gone && !moved {
+                    tx.animated();
                 }
                 reacted | gone | moved
             }
@@ -83,10 +110,9 @@ pub(crate) fn poll(s: &mut App, tx: &mut Tx) -> bool {
 fn message(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
     match m {
         Incoming::Reconnected => {
-            tx.instant();
+            tx.animated();
             crate::connect::picker_reads::refresh(s);
             s.windows_forgotten();
-            crate::session_state::reconnected(s, tx);
             crate::location_missing::reconnected(s, tx);
             let active_server = crate::servers::runtime::active(s).clone();
             s.sidebar_inbox.branches.reconnected(&active_server);
@@ -103,6 +129,7 @@ fn message(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
             s.check_sends();
             s.reconnected_starts(tx);
             s.resync_view();
+            crate::session_state::reconnected(s, tx);
             crate::settings::pages::extensions::on_server_reconnected(s, &active_server);
             crate::session::meta::flags::reset_server(s);
             #[cfg(not(target_arch = "wasm32"))]
@@ -115,6 +142,7 @@ fn message(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
         // The first open: the link was never down, but the health poll can stand down now.
         Incoming::Opened => {
             reconnect::back(s);
+            crate::inbox_model::retry_failed_archived(s);
             let active_server = crate::servers::runtime::active(s).clone();
             crate::plugin_host::bridge::servers::on_stream_up(s, &active_server);
             crate::start_location::ask(s);
@@ -147,7 +175,7 @@ fn message(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
 /// is the toast for a failed write (a read stays in the debug bar: the app retries those).
 fn failed(s: &mut App, e: opencode_kit::wire_error::WireError, tx: &mut Tx) {
     reconnect::call_failed(s, &e, tx);
-    if permission::failed(s, &e) {
+    if reconnect::shared_failed(s, &e, tx) || permission::failed(s, &e) {
         return;
     }
     status_toast::from_wire(s, e);
@@ -172,11 +200,11 @@ fn settled(s: &mut App, ticket: Ticket, result: Result<Option<SessionInfo>, open
 
 /// One reply to this window's own reads and writes.
 fn reply(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
-    if !matches!(m, Incoming::Status(_) | Incoming::Failed(_) | Incoming::ActiveFailed(_) | Incoming::StreamDown(_) | Incoming::Unanswered(_) | Incoming::SendFailed { .. }) {
-        reconnect::heard(s);
-    }
+    let link_changed = !matches!(m, Incoming::Status(_) | Incoming::Failed(_) | Incoming::ActiveFailed(_) | Incoming::StreamDown(_) | Incoming::Unanswered(_) | Incoming::SendFailed { .. })
+        && reconnect::heard(s);
     match m {
         Incoming::Sessions(list) => {
+            s.stops.active_sync.sessions_landed();
             let promoted: Vec<SessionInfo> = if s.queue.starts.is_empty() {
                 Vec::new()
             } else {
@@ -191,7 +219,8 @@ fn reply(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
             }
         }
         Incoming::Info(mut info) => {
-            let promoted = s.queue.starts.has(&info.id) && s.promote_start(&info.id, Some(info.clone()), tx);
+            let sid = info.id.clone();
+            let promoted = s.queue.starts.has(&sid) && s.promote_start(&sid, Some(info.clone()), tx);
             if rune::Tracked::untracked(&s.recent_page).would_record_info(&info) {
                 s.recent_page.record_info(&info);
             }
@@ -200,44 +229,48 @@ fn reply(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
                 s.recent_page.observe(&info);
             }
             let parent = info.parent.clone();
+            let revert_sid = info.revert().map(|b| (info.id.clone(), b.to_owned()));
             let root = s.root_of(&info.id).to_owned();
             let tab_before = s.tab_status(&root);
-            let (changed, visible_meta) = match s.sessions.iter().position(|x| x.id == info.id) {
+            let (changed, visible_meta) = match s.session_index(&info.id) {
                 Some(idx) => {
-                    let old = &s.sessions[idx];
+                    let old = &rune::Tracked::untracked(&s.sessions)[idx];
                     info.viewed = info.viewed.max(old.viewed);
                     let meta = old.title != info.title
                         || old.directory != info.directory
                         || old.parent != info.parent
                         || old.project != info.project
-                        || old.revert != info.revert
-                        || old.outcome != info.outcome
+                        || old.revert() != info.revert()
+                        || old.outcome_str() != info.outcome_str()
                         || old.cost.to_bits() != info.cost.to_bits()
                         || old.model != info.model
                         || old.agent != info.agent;
-                    let any = meta
-                        || old.updated != info.updated
-                        || old.idle != info.idle
-                        || old.viewed != info.viewed
-                        || old.busy != info.busy
-                        || old.created != info.created
-                        || old.archived != info.archived
-                        || old.metadata != info.metadata;
+                    let any = meta || !crate::session_cost::session_info_eq(old, &info);
                     if any {
-                        s.sessions[idx] = info.clone();
+                        info.id = old.id.clone();
+                        s.sessions[idx] = info;
                     }
                     (any, meta)
                 }
                 None => {
-                    s.sessions.push(info.clone());
+                    s.sessions.push(info);
                     (true, true)
                 }
             };
+            if let Some((sid, boundary)) = revert_sid {
+                s.unpack_cold_for_revert(&sid, &boundary);
+            }
             if changed {
                 s.session_search.invalidate();
             }
             if let Some(missing) = parent.and_then(|p| s.missing_ancestor(&p)) {
                 s.fetch_info(&missing);
+            }
+            if let crate::Route::Session { id, server } = (*s.route).clone()
+                && server == *crate::servers::runtime::active(s)
+                && (id == sid || s.root_of(&id) == root)
+            {
+                s.ensure_session_worktrees(&id, false);
             }
             crate::rewind::read_sessions(s);
             if visible_meta {
@@ -250,26 +283,41 @@ fn reply(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
                 || matches!(&*s.route, crate::Route::Session { id, .. } if s.root_of(id) == root);
             return promoted || recent_changed || visible_meta || tab_before != tab_after || (changed && shown_here);
         }
-        Incoming::Children { sessions, .. } => s.children_listed(sessions),
+        Incoming::Children { sessions, .. } => return s.children_listed(sessions) || link_changed,
         Incoming::Messages { session, messages } => {
+            s.pages.sync.server_read(&session);
             if s.queue.starts.has(&session) {
                 s.promote_start(&session, None, tx);
             }
             s.tail_page(&session);
             s.judge_sends_by_page(&session, &messages);
             s.check_sends();
-            let cold = s.launch.cold_transcript.as_ref().is_some_and(|c| c.id == session);
+            let active_srv = crate::servers::runtime::active(s).clone();
+            crate::restore::clear_boot_preview(s, &active_srv, &session);
+            let cold = Tracked::untracked(&s.launch).cold_transcripts.contains_key(&session);
             if cold {
-                s.launch.cold_transcript = None;
+                s.launch.cold_transcripts.remove(&session);
             }
-            let first = !s.transcripts.contains_key(&session);
-            let t = s.transcripts.entry(session.clone()).or_insert_with(|| Transcript { session: session.clone(), messages: vec![] });
-            attachments::reconcile(&mut s.composer_ext.attach.echoes, t, &messages);
-            let delivered: Vec<String> = messages.iter().map(|m| m.id().to_owned()).collect();
-            match s.kernel.slots.get_mut(&crate::events::STREAM_GAPS).0.get_mut(&session) {
-                Some(gapped) => t.merge_caught(messages, gapped),
-                None => t.merge(messages),
-            }
+            let echoes = &mut s.composer_ext.attach.echoes;
+            let has_gap = s.kernel.slots.untracked(&crate::events::STREAM_GAPS).0.contains_key(&session);
+            let gaps_slot = &mut s.kernel.slots;
+            let (first, delivered) = s.transcript_edits.edit_or_insert(&mut s.transcripts, &session, |t, first| {
+                let before_reconcile = t.messages.len();
+                attachments::reconcile(echoes, t, &messages);
+                let echo_dropped = t.messages.len() != before_reconcile;
+                let delivered: Vec<String> = messages.iter().map(|m| m.id().to_owned()).collect();
+                let dirty = if has_gap
+                    && let Some(gapped) = gaps_slot.get_mut(&crate::events::STREAM_GAPS).0.get_mut(&session)
+                {
+                    t.merge_caught(messages, gapped);
+                    0
+                } else {
+                    t.merge_from(messages)
+                };
+                let dirty = if echo_dropped { 0 } else { dirty };
+                ((dirty != usize::MAX).then_some(dirty), (first, delivered))
+            });
+            crate::subagents::marks::note_transcript(s, &session);
             reconnect::page_in(s, &session);
             s.settle_inbox(&session, &delivered);
             if (first || cold) && s.route == Route::here(session.clone()) {
@@ -285,10 +333,16 @@ fn reply(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
             }
             // A restored or `--session` route verified via `Request::Lookup` returned 404: fall back to Home.
             let here = crate::servers::runtime::active(s);
-            if s.route == Route::here(id.clone()) && !s.tabs.iter().any(|t| !t.is_draft() && t.server == *here && t.id == id) {
-                s.launch.cold_transcript = None;
+            let has_tab = s.tabs.iter().any(|t| !t.is_draft() && t.server == *here && t.id == id);
+            if s.route == Route::here(id.clone()) && !has_tab {
+                if Tracked::untracked(&s.launch).cold_transcripts.contains_key(&id) {
+                    s.launch.cold_transcripts.remove(&id);
+                }
                 *s.route = Route::Home;
                 return true;
+            }
+            if has_tab || s.services.session_states.get(here.as_str(), &id).is_some() {
+                return crate::session_state::missing(s, &id, tx);
             }
             return false;
         }
@@ -334,7 +388,7 @@ fn reply(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
                 if s.queue.starts.has(&session) && s.unsent.state(&id) == Some(crate::send_failed::State::Failed) {
                     s.start_failed(&session, &id, &error, tx);
                 }
-            } else if s.queue.starts.is_cancelled(&session) {
+            } else if s.handle_cancelled_failed(&session) {
                 return false;
             } else if !s.start_failed(&session, &id, &error, tx) && !s.send_failed(&id, &error) {
                 status_toast::from_wire(s, error);
@@ -375,7 +429,7 @@ fn reply(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
             return message(s, Incoming::Opened, tx);
         }
         Incoming::Active(ids) => {
-            tx.instant();
+            tx.animated();
             // Overlay execution SSE events received while `Request::Active` was in flight so live
             // transitions supersede the snapshot (`packages/client/src/solid/data.ts:783-807`).
             let deltas = s.stops.active_sync.landed();
@@ -401,17 +455,22 @@ fn reply(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
             *s.running = merged.into_iter().filter(|id| !s.stops.pending(id)).collect();
         }
         Incoming::Projects(projects) => {
+            s.stops.active_sync.projects_landed();
             s.session_search.invalidate();
-            tx.instant();
+            tx.animated();
             *s.projects = projects;
             s.sort_projects();
-            s.list_unlisted_worktrees();
         }
         Incoming::DefaultDirectory(directory) => crate::start_location::answered(s, directory),
         Incoming::Flags { directory, req, outcome } => crate::session::meta::flags::answered(s, req, directory, outcome, tx),
         Incoming::ProjectOpened { location, projects, session } => {
+            let pid = location.project_id.clone();
             s.apply_project_opened(location, projects, session, tx);
-            s.list_unlisted_worktrees();
+            if opencode_kit::model::project_git(&pid)
+                && !s.kernel.slots.untracked(&crate::new_worktree::NEW_WORKTREE).is_listed(&pid)
+            {
+                s.list_worktrees(&pid);
+            }
         }
         Incoming::Settled { ticket, result } => settled(s, ticket, result, tx),
         #[cfg(not(target_arch = "wasm32"))]
@@ -452,11 +511,11 @@ impl App {
         let mut at = 0;
         while at < gone.len() {
             let parent = gone[at].clone();
-            gone.extend(self.sessions.iter().filter(|s| s.parent.as_deref() == Some(parent.as_str())).map(|s| s.id.clone()));
+            gone.extend(self.sessions.iter().filter(|s| s.parent.as_deref() == Some(parent.as_str())).map(|s| s.id.to_string()));
             at += 1;
         }
         let before = self.sessions.len();
-        self.sessions.retain(|s| !gone.contains(&s.id));
+        self.sessions.retain(|s| !gone.iter().any(|id| id == &s.id));
         let mut removed = self.sessions.len() != before;
         for id in &gone {
             removed |= self.running.remove(id);

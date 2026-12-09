@@ -13,6 +13,10 @@ use serde_json::Value;
 
 use super::service::{Info, auth_header, normalize_origin};
 
+/// The handoff saves running Code Mode scripts before it answers, so allow a little longer than a
+/// regular request (`packages/client/src/pty-handoff.ts`).
+const HANDOFF_TIMEOUT: Duration = Duration::from_secs(3);
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Source {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -60,13 +64,14 @@ fn now_ms() -> i64 {
 
 fn post_pty(info: &Info, path: &str, timeout: Duration) -> Result<Value, String> {
     let base = normalize_origin(&info.url).unwrap_or_else(|| info.url.trim_end_matches('/').to_owned());
-    let agent: ureq::Agent = net_trust::agent_config_for(&base)
-        .timeout_global(Some(timeout))
-        .http_status_as_error(true)
-        .max_redirects(0)
-        .proxy(None)
-        .build()
-        .into();
+    let agent = net_trust::build_agent(
+        net_trust::agent_config_for(&base)
+            .timeout_global(Some(timeout))
+            .http_status_as_error(true)
+            .max_redirects(0)
+            .proxy(None)
+            .build(),
+    );
     let mut req = agent.post(format!("{base}{path}")).header("Content-Type", "application/json");
     if let Some(auth) = auth_header(info.password.as_deref()) {
         req = req.header("Authorization", &auth);
@@ -126,7 +131,7 @@ fn publish(file: &Path, info: &Info, handoff: Option<Handoff>) {
     }
 }
 
-/// `PtyHandoff.prepare` (`packages/client/src/pty-handoff.ts:19-46`).
+/// `PtyHandoff.prepare` (`packages/client/src/pty-handoff.ts:22-50`).
 pub(super) fn prepare(file: &Path, info: &Info, timeout: Duration) {
     if let Some(existing) = read(file)
         && existing.expires_at > now_ms()
@@ -134,7 +139,7 @@ pub(super) fn prepare(file: &Path, info: &Info, timeout: Duration) {
     {
         return;
     }
-    let handoff = match post_pty(info, "/api/experimental/persistent-pty/handoff", timeout).and_then(|v| parse_handoff(&v)) {
+    let handoff = match post_pty(info, "/api/experimental/persistent-pty/handoff", timeout.max(HANDOFF_TIMEOUT)).and_then(|v| parse_handoff(&v)) {
         Ok(h) => Some(h),
         Err(_) => {
             if let Some(concurrent) = read(file)

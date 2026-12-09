@@ -78,15 +78,15 @@ pub trait QuoteHost: opencode_kernel::AppEnv {
     /// - `None` when nothing went (immediate failure),
     /// - `Some(None)` when it went locally with no server prompt id to wait on (fixture/story),
     /// - `Some(Some(id))` when it went out under prompt id `id` (settled via [`send_result`]).
-    fn send_quote(&mut self, key: u64, tx: &mut Tx) -> Option<Option<String>> {
-        let _ = (key, tx);
+    fn send_quote(&mut self, key: u64, from: Option<&str>, tx: &mut Tx) -> Option<Option<String>> {
+        let _ = (key, from, tx);
         None
     }
 
     /// Sends a standalone browser, file, or review comment using the composer's default delivery
     /// (Send when idle; Steer or Queue matching the user's follow-up setting when busy; `UP-137`).
-    fn send_comment(&mut self, key: u64, tx: &mut Tx) -> Option<Option<String>> {
-        let _ = (key, tx);
+    fn send_comment(&mut self, key: u64, from: Option<&str>, tx: &mut Tx) -> Option<Option<String>> {
+        let _ = (key, from, tx);
         None
     }
 
@@ -457,6 +457,7 @@ fn add_text(host: &mut dyn QuoteHost, text: String, from: Option<serde_json::Val
     tx.clear_text_selection();
     // The card lands in the click, with nothing moving, as in Desktop.
     tx.instant();
+    tx.follow_edge();
     let (key, anchor) = {
         let q = host.quotes_mut();
         let source = q.selection.take().filter(|_| !outside).map(|h| h.source).unwrap_or_default();
@@ -629,7 +630,7 @@ pub fn bar_with<S: 'static>(p: &Pal, truncated: bool, on: impl Fn(&mut S, &mut T
     button = if truncated {
         button.opacity(0.5)
     } else {
-        button.hover(p.hover).press(p.pressed).on_press_tx(on)
+        button.hover(p.hover).press(p.pressed).on_press(on)
     };
     bar_frame_shell(p, truncated, button)
 }

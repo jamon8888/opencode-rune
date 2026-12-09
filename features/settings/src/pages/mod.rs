@@ -8,6 +8,7 @@ pub mod console_link;
 pub mod experimental;
 pub mod extensions;
 pub mod general;
+pub mod go_usage;
 pub mod models;
 pub mod models_title;
 pub mod notifications;
@@ -185,6 +186,8 @@ pub struct State {
     pub extensions: extensions::State,
     /// The Connected row whose account menu, options or rename field is open on Providers.
     pub accounts: providers::Accounts,
+    /// Per-server cached OpenCode Go usage allowance and popover state on Providers (`opencode#68413`).
+    pub go_usage: go_usage::State,
     /// Settings search in the rail (`search.rs`).
     pub find: crate::search::Find,
     /// Appearance's three font fields, as typed.
@@ -203,15 +206,20 @@ pub struct State {
     pub server: servers::Scope,
     /// Preferences' Timeline section.
     pub timeline: timeline::State,
+    /// New navigation Sessions to show custom days input.
+    pub nav_show_days: TextEdit,
     /// A project's own pages.
     pub project: project::State,
-    /// Fallback target so provider rename `on_edit` never panics if fired after close.
-    scratch_account_rename: TextEdit,
-    /// Fallback target so theme picker `on_edit` never panics if fired after close.
-    scratch_theme_query: TextEdit,
 }
 
 impl State {
+    /// True when Settings has in-flight background work (worktree delete timers or an armed
+    /// unavailable-server retry probe) that must continue polling after Settings closes.
+    pub fn has_background_work(&self) -> bool {
+        self.worktrees.has_pending_work()
+            || matches!(self.server.wait, servers::unavailable::Wait::Armed { .. })
+    }
+
     /// Takes focus out of every field on the pages.
     pub fn blur_fields(&mut self) {
         self.search.focused = false;
@@ -224,14 +232,7 @@ impl State {
         self.project.name.focused = false;
         self.project.startup.focused = false;
         self.project.rename.focused = false;
-    }
-
-    pub(crate) fn account_rename_field_mut(&mut self) -> &mut TextEdit {
-        self.accounts.field_mut().unwrap_or(&mut self.scratch_account_rename)
-    }
-
-    pub(crate) fn theme_picker_query_mut(&mut self) -> &mut TextEdit {
-        self.theme_picker.query_mut().unwrap_or(&mut self.scratch_theme_query)
+        self.nav_show_days.focused = false;
     }
 }
 
@@ -248,6 +249,12 @@ pub const LINE: TextStyle = TextStyle::new(13.0, 440.0).lh(24.0);
 /// Shows `page` (Desktop's `surface.select`): resets ephemeral page UI state and kicks off loads
 /// for pages that read from the server.
 pub fn show_page(host: &mut dyn SettingsHost, page: Page) {
+    if host.settings_pages().page == Page::Appearance {
+        appearance::commit_terminal_font_on_leave(host);
+    }
+    if host.settings_pages().page == Page::General {
+        sidebar_nav::commit_show_days_on_leave(host);
+    }
     let was_confirm = matches!(host.settings_pages().accounts, providers::Accounts::Confirm(_));
     let _ = host.settings_pages_mut().accounts.step(providers::Event::Close);
     if was_confirm {
@@ -261,13 +268,19 @@ pub fn show_page(host: &mut dyn SettingsHost, page: Page) {
         host.switch_server(&key);
     }
     match &page {
-        Page::Providers => host.sync_catalogs(None),
+        Page::Providers => {
+            host.sync_catalogs(None);
+            go_usage::load(host);
+        }
         Page::Models => {
             host.sync_catalogs(None);
             models_title::load(host);
         }
         Page::Extensions => {
             extensions::load(host);
+        }
+        Page::General => {
+            sidebar_nav::sync_show_days_field(host);
         }
         Page::Appearance => {
             let fields = appearance::Fields::from(host.settings());
@@ -284,6 +297,9 @@ pub fn show_page(host: &mut dyn SettingsHost, page: Page) {
         }
         _ => {}
     }
+    if host.settings_pages().page == Page::Providers && page != Page::Providers {
+        go_usage::close(host);
+    }
     if host.settings_pages().page == Page::Appearance && page != Page::Appearance {
         theme_picker::dispose(host);
     }
@@ -292,7 +308,8 @@ pub fn show_page(host: &mut dyn SettingsHost, page: Page) {
         host.settings_pages_mut().models_paint.reset();
     }
     if host.settings_pages().page == Page::About {
-        host.settings_pages_mut().wordmark.activate(false);
+        let now = host.clock();
+        host.settings_pages_mut().wordmark.activate(false, now);
         about::close_notices(host);
     }
     host.settings_pages_mut().page = page;
@@ -306,7 +323,8 @@ pub fn open_page(host: &mut dyn SettingsHost, page: Page, tx: &mut Tx) {
     let about = page == Page::About;
     show_page(host, page);
     if about {
-        host.settings_pages_mut().wordmark.activate(true);
+        let now = host.clock();
+        host.settings_pages_mut().wordmark.activate(true, now);
     }
 }
 
@@ -424,20 +442,16 @@ pub fn select_some<H: SettingsHost + PopupHost + 'static>(
     select_with_highlight(s, p, key, label, options, current, pick, None)
 }
 
-/// [`select`] that also calls `highlight` when a choice becomes highlighted in the drawn menu
-/// (hover or arrow keys), matching official `Select`'s `onHighlight` (`notifications.tsx:53`).
-#[allow(clippy::too_many_arguments)]
-pub fn select_preview<H: SettingsHost + PopupHost + 'static>(
+pub(crate) fn select_choice<H: SettingsHost + PopupHost + 'static>(
     s: &H,
     p: &Pal,
     key: &str,
     label: &str,
-    options: Vec<(String, String)>,
-    current: &str,
-    pick: fn(&mut dyn SettingsHost, &str, &mut Tx),
-    highlight: fn(&mut dyn SettingsHost, &str),
+    ch: &crate::preferences::ChoiceControl,
 ) -> El {
-    select_with_highlight(s, p, key, label, options.into_iter().map(|(id, title)| (id, title, true)).collect(), current, pick, Some(highlight))
+    let options = (ch.options)(s).into_iter().map(|(id, title)| (id, title, true)).collect();
+    let write = ch.set;
+    select_with_highlight(s, p, key, label, options, ch.current(s), move |host, id, tx| write.apply(host, id, tx), ch.preview)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -448,7 +462,7 @@ fn select_with_highlight<H: SettingsHost + PopupHost + 'static>(
     label: &str,
     options: Vec<(String, String, bool)>,
     current: &str,
-    pick: fn(&mut dyn SettingsHost, &str, &mut Tx),
+    pick: impl Fn(&mut dyn SettingsHost, &str, &mut Tx) + Copy + 'static,
     highlight: Option<fn(&mut dyn SettingsHost, &str)>,
 ) -> El {
     let shown = options.iter().find(|(id, _, _)| id == current).map_or_else(String::new, |(_, l, _)| l.clone());
@@ -461,7 +475,7 @@ fn select_with_highlight<H: SettingsHost + PopupHost + 'static>(
         .current(Some(&shown))
         .label(label.clone())
         .open(open)
-        .trigger(kit(p))
+        .trigger(&kit(p))
         .menu_button(anchor_key, move |s: &mut H, tx: &mut Tx| {
             let menu = Menu::picker_some(label.clone(), options.clone(), &current).gap(6.0);
             popup::open(s, menu, anchor.clone(), tx, move |s: &mut H, picked, tx| {
@@ -474,18 +488,6 @@ fn select_with_highlight<H: SettingsHost + PopupHost + 'static>(
                 popup::set_highlight(s, move |s: &mut H, id: &str| cb(s, id));
             }
         })
-}
-
-/// A select over a closed choice (`prefs::Choice`).
-pub fn choice<H: SettingsHost + PopupHost + 'static, C: crate::Choice>(
-    s: &H,
-    p: &Pal,
-    key: &str,
-    label: &str,
-    current: C,
-    pick: fn(&mut dyn SettingsHost, &str, &mut Tx),
-) -> El {
-    select(s, p, key, label, C::ALL.iter().map(|c| (c.name().to_owned(), c.label().to_owned())).collect(), current.name(), pick)
 }
 
 fn clear_filter_field(s: &mut dyn SettingsHost, field: fn(&mut State) -> &mut TextEdit, tx: &mut Tx) {
@@ -558,7 +560,7 @@ pub fn filter_field<H: SettingsHost + 'static>(
             .hover(p.hover)
             .press(p.pressed)
             .focus_inset(p)
-            .on_press_tx(move |s: &mut H, tx: &mut Tx| clear_filter_field(s, field, tx))
+            .on_press(move |s: &mut H, tx: &mut Tx| clear_filter_field(s, field, tx))
             .child(icon(&ic::XMARK_SMALL, 16.0).color(p.icon_muted))
     });
     let mut box_el = row()
@@ -615,7 +617,33 @@ pub fn text_field<H: SettingsHost + 'static>(
         .height(28.0)
         .on_edit(move |s: &mut H| field(s.settings_pages_mut()))
         .on_change(move |s: &mut H, tx: &mut Tx| change(s, tx))
-        .build(kit(p))
+        .build(&kit(p))
+        .key(key.to_owned())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn text_field_with_commit<H: SettingsHost + 'static>(
+    p: &Pal,
+    key: &str,
+    label: &str,
+    placeholder: &str,
+    edit: &TextEdit,
+    style: TextStyle,
+    field: fn(&mut State) -> &mut TextEdit,
+    change: fn(&mut dyn SettingsHost, &mut Tx),
+    commit: fn(&mut dyn SettingsHost, &mut Tx),
+) -> El {
+    TextInput::new(edit)
+        .placeholder(placeholder.to_owned())
+        .label(label.to_owned())
+        .width(if crate::rows_wrap() { None } else { Some(220.0) })
+        .text_style(style)
+        .height(28.0)
+        .on_edit(move |s: &mut H| field(s.settings_pages_mut()))
+        .on_change(move |s: &mut H, tx: &mut Tx| change(s, tx))
+        .on_submit(move |s: &mut H, tx: &mut Tx| commit(s, tx))
+        .on_blur(move |s: &mut H, tx: &mut Tx| commit(s, tx))
+        .build(&kit(p))
         .key(key.to_owned())
 }
 
@@ -633,7 +661,7 @@ pub fn ghost_button<H: SettingsHost + 'static>(
     if !enabled {
         return b;
     }
-    b.on_press_tx(move |s: &mut H, tx: &mut Tx| {
+    b.on_press(move |s: &mut H, tx: &mut Tx| {
         tx.instant();
         press(s, tx);
     })

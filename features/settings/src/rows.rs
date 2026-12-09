@@ -8,11 +8,11 @@ use rune_kit::Switch;
 use crate::host::SettingsHost;
 use crate::shell;
 /// `.settings-section-title`: 13 on 16 at 530.
-const SECTION: TextStyle = TextStyle::new(13.0, 530.0).lh(16.0);
-/// `settings-row-description`: 13 on 20 at 440.
-const BODY: TextStyle = TextStyle::new(13.0, 440.0).lh(20.0);
+const SECTION: TextStyle = opencode_ui::style::UI_MED;
+/// `settings-row-description`: 13 on 18 at 440 so multi-line descriptions wrap cleanly without negative margin pull.
+const BODY: TextStyle = TextStyle::new(13.0, 440.0).lh(18.0).tracking(-0.04);
 /// `settings-row-title`: 13 on 16 at 530, -0.04 tracking.
-const ROW_TITLE: TextStyle = TextStyle::new(13.0, 530.0).lh(16.0).tracking(-0.04);
+const ROW_TITLE: TextStyle = opencode_ui::style::UI_MED;
 
 /// The Settings screen in a panel `size` points large (0 when not measured yet).
 pub fn page<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal, size: (f32, f32)) -> El {
@@ -61,7 +61,7 @@ thread_local! {
 
 /// Notes the page's width (`.settings-panel`'s, 0 at full size) for the rows this frame builds,
 /// and whether the window is at least 640 wide.
-pub(crate) fn note_panel_width(width: f32, sm: bool) {
+pub fn note_panel_width(width: f32, sm: bool) {
     ROWS_WRAP.set((width > 0.0 && width <= 520.0) || !sm);
     COMPACT.set(width > 0.0);
 }
@@ -86,10 +86,9 @@ fn setting_row(p: &Pal, key: &str, title: &str, about: Option<El>, control: El, 
         .grow(1.0)
         .shrink()
         .min_w(0.0)
-        .gap(8.0)
+        .gap(4.0)
         .child(text(title.to_owned()).key("title").font(ROW_TITLE).color(p.text).wrap())
-        // `margin-block: -3.5px` keeps its 20 pt lines on the title's 16 pt rhythm.
-        .children(about.map(|a| a.key("about").my(-3.5)));
+        .children(about.map(|a| a.key("about")));
     if ROWS_WRAP.get() {
         return col()
             .key(format!("setting-{key}"))
@@ -128,7 +127,7 @@ pub(crate) fn open_external(host: &mut dyn SettingsHost, url: &str, tx: &mut Tx)
 /// Desktop's switch in a settings row (`switch.css`, compact, as the web draws it), with the 4 pt
 /// padding a row gives it, named by the row's `title` and described by `about`.
 pub fn switch(p: &Pal, key: &str, on: bool) -> El {
-    Switch::new(on).web().build(kit(p)).key(key.to_owned()).padding(4.0).labelled_by("title").described_by("about")
+    Switch::new(on).web().build(&kit(p)).key(key.to_owned()).padding(4.0).labelled_by("title").described_by("about")
 }
 
 /// `--v2-elevation-button-neutral`: a drop and the 0.5px ring outside the button, and in dark the

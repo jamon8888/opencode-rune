@@ -23,7 +23,7 @@ const AGE: TextStyle = TextStyle::new(12.0, 440.0).lh(16.0).tracking(-0.04).feat
 /// Show more and Archived: a ghost-muted Button (`button.css`), 13/20, 440.
 const BUTTON: TextStyle = TextStyle::new(13.0, 440.0).lh(20.0).tracking(-0.04).features("\"tnum\"");
 /// The chevron's turn (`transition-transform`: 150 ms, Tailwind's default ease).
-const TURN: Curve = Curve::tween(0.15, Easing::cubic(0.4, 0.0, 0.2, 1.0));
+const TURN: Spring = Spring::new(0.15, 0.0);
 
 /// The inbox in the sidebar's list slot. `inset` is the sidebar's start and end padding, which
 /// the Working shelf's hairline bleeds across to the panel's edge.
@@ -31,7 +31,7 @@ pub(crate) fn inbox(s: &App, p: &Pal, inset: (f32, f32)) -> El {
     if s.sidebar_inbox.loading() {
         // Until the first load settles: Desktop's `Loader`, centred 8 in (`flex justify-center p-2`).
         return col().key("sidebar-inbox").role("list").label_static(t!("settings.general.row.interfaceMode.inbox")).w_full().grow(1.0).shrink().min_h(0.0).child(
-            row().key("inbox-loading").w_full().padding(8.0).justify_center().child(rune_kit::Loader::new().build(crate::palette::kit(p))),
+            row().key("inbox-loading").w_full().padding(8.0).justify_center().child(rune_kit::Loader::new().build(&crate::palette::kit(p))),
         );
     }
     let order = s.inbox_order();
@@ -61,11 +61,12 @@ pub(crate) fn inbox(s: &App, p: &Pal, inset: (f32, f32)) -> El {
             CARD_H + 2.0,
             move |_: &App, i| keys[i].key(&key_order, &key_drafts, &epoch).into(),
             move |s: &App, i| {
-                let item = &built[i];
-                el().w_full().pt(space_above(&built, i)).child(item.build(s, &pal, &built_order, &built_drafts, &built_epoch))
+                let row = el().w_full().pt(space_above(&built, i)).pb(space_below(&built, i)).child(built[i].build(s, &pal, &built_order, &built_drafts, &built_epoch));
+                if matches!(built[i], Line::Card { .. }) { row.transition(super::tab_strip::place_change()) } else { row }
             },
         )
-        .virtual_rows_version(version);
+        .virtual_rows_version(version)
+        .virtual_overscan(0.5, 0.25);
     col()
         .key("sidebar-inbox")
         .role("list")
@@ -251,10 +252,11 @@ pub(crate) fn reveal(s: &App, key: &str, tx: &mut Tx) {
     tx.scroll_into_view(row.unwrap_or(card));
 }
 
-/// The room above row `i`, as the groups' gaps and padding laid it out.
+/// The room above row `i`, as the groups' gaps and padding laid it out, less what the row above
+/// holds under itself ([`space_below`]).
 fn space_above(items: &[Line], i: usize) -> f32 {
     let Some(prev) = i.checked_sub(1).map(|j| items[j]) else { return 0.0 };
-    match (prev, items[i]) {
+    let gap = match (prev, items[i]) {
         // Under a group: its 10 of padding and the list's 2. A group shut is its header alone.
         (Line::Card { .. } | Line::More | Line::Draft { .. } | Line::Toggle(_), Line::Header(_) | Line::Toggle(_)) => 12.0,
         // Drafts' group ends with its own 10 before the open session's card too.
@@ -263,7 +265,14 @@ fn space_above(items: &[Line], i: usize) -> f32 {
         (Line::Card { g: above, .. }, Line::Card { g, .. }) if above != g => 12.0,
         (Line::Header(_) | Line::Drafts | Line::Toggle(_), _) | (_, Line::More) => 8.0,
         _ => 2.0,
-    }
+    };
+    gap - space_below(items, i - 1)
+}
+
+/// The room under row `i` that its own row holds: a header keeps 6 of the 8 under it, so the gap
+/// stays put when the row after it leaves, rather than that row's 2 growing to 8 as the next comes up.
+fn space_below(items: &[Line], i: usize) -> f32 {
+    if matches!(items[i], Line::Header(_) | Line::Drafts | Line::Toggle(_)) && i + 1 < items.len() { 6.0 } else { 0.0 }
 }
 
 impl Line {
@@ -297,14 +306,14 @@ impl Line {
             },
             Line::Toggle(Group::Archived) => {
                 let open = s.kernel.slots.get(&crate::restore::RESTORE).inbox.archived_expanded;
-                toggle_header(s, p, Group::Archived, open, false).on_press_tx(|s: &mut App, tx: &mut Tx| {
-                    if !tx.by_keys() { s.sidebar_inbox.focus.note_pointer(); }
+                toggle_header(s, p, Group::Archived, open, false).on_press(|s: &mut App, tx: &mut Tx| {
+                    if !tx.by_keys() { s.inbox_focus.note_pointer(); }
                     tx.instant();
                     s.toggle_inbox_archived();
                 })
             }
             Line::Toggle(_) => working_header(s, p, s.kernel.slots.get(&crate::restore::RESTORE).inbox.working_expanded),
-            Line::Card { g, at, pos, size } => match s.inbox_entry_of(&order.rows[at]) {
+            Line::Card { g, at, pos, size } => match s.inbox_entry_of(&order.rows[at].server, &order.rows[at].id) {
                 Some(e) => card(s, p, &e, false, g, current_epoch).position_in_set(pos, size),
                 // Gone since the rows were read: the next reading drops it.
                 None => el().key(self.element_key(order, drafts)).h(CARD_H),
@@ -313,8 +322,8 @@ impl Line {
                 let label = if s.kernel.slots.get(&crate::restore::RESTORE).inbox.recent_expanded { t!("sidebar.inbox.showLess") } else { t!("sidebar.inbox.showMore") };
                 // Focus stays on the button, which goes to the group's end as Show less, and
                 // the list stays where it is (`inbox.tsx`: the same button, its label changed).
-                ghost_button(p, "inbox-more", label).on_press_tx(|s: &mut App, tx: &mut Tx| {
-                    if !tx.by_keys() { s.sidebar_inbox.focus.note_pointer(); }
+                ghost_button(p, "inbox-more", label).on_press(|s: &mut App, tx: &mut Tx| {
+                    if !tx.by_keys() { s.inbox_focus.note_pointer(); }
                     tx.instant();
                     let opening = !s.kernel.slots.get(&crate::restore::RESTORE).inbox.recent_expanded;
                     s.toggle_inbox_recent();
@@ -328,7 +337,7 @@ impl Line {
                     let brought = order.group(Group::Recent).len().saturating_sub(first);
                     let near = brought as f32 * (CARD_H + 2.0) <= 1.5 * s.sidebar_inbox.height;
                     if opening && !near && let Some(row) = order.group(Group::Recent).get(first) {
-                        tx.focus(row.key.clone(), s.sidebar_inbox.focus.ring());
+                        tx.focus(row.key.clone(), s.inbox_focus.ring());
                     }
                 })
             }
@@ -378,7 +387,7 @@ fn working(s: &App, p: &Pal, order: &Order, inset: (f32, f32)) -> El {
         .gap(8.0)
         .pt(7.0)
         // From 1pt into the sidebar to 1pt short of the panel, past the 8pt gutter (`--sidebar-divider-bleed`).
-        .child(el().key("inbox-working-rule").absolute(1.0 - inset.0, 0.0).w(*s.sidebar_w - 2.0 + 8.0).h(1.0).fill(p.border_muted))
+        .child(el().key("inbox-working-rule").pin(Some(1.0 - inset.0), Some(0.0), Some(1.0 - inset.1 - 8.0), None).h(1.0).fill(p.border_muted))
         .child(working_header(s, p, open));
     if s.sidebar_inbox.height > 0.0 {
         shelf = shelf.max_h(s.sidebar_inbox.height * 0.4);
@@ -388,7 +397,8 @@ fn working(s: &App, p: &Pal, order: &Order, inset: (f32, f32)) -> El {
             .key("content")
             .w_full()
             .gap(2.0)
-            .children(shown.into_iter().filter_map(|at| s.inbox_entry_of(&order.rows[at])).map(|e| card(s, p, &e, true, Group::Working, "")));
+            .growth(rune::GrowthSpec::default())
+            .children(shown.into_iter().filter_map(|at| s.inbox_entry_of(&order.rows[at].server, &order.rows[at].id)).map(|e| card(s, p, &e, true, Group::Working, "").transition(super::tab_strip::place_change())));
         shelf = shelf.child(scroller(p, "inbox-working-rows", rows));
     }
     shelf
@@ -401,8 +411,8 @@ fn header(p: &Pal, id: &str, label: &str) -> El {
 
 /// The Working header, on the shelf or in the list: its label shimmers while it's shut.
 fn working_header(s: &App, p: &Pal, open: bool) -> El {
-    toggle_header(s, p, Group::Working, open, !open).on_press_tx(|s: &mut App, tx: &mut Tx| {
-        if !tx.by_keys() { s.sidebar_inbox.focus.note_pointer(); }
+    toggle_header(s, p, Group::Working, open, !open).on_press(|s: &mut App, tx: &mut Tx| {
+        if !tx.by_keys() { s.inbox_focus.note_pointer(); }
         tx.instant();
         s.toggle_inbox_working();
     })
@@ -412,7 +422,7 @@ fn working_header(s: &App, p: &Pal, open: bool) -> El {
 /// turns shut, and whose label shimmers when `shimmer`.
 fn toggle_header(s: &App, p: &Pal, g: Group, open: bool, shimmer: bool) -> El {
     let label = if shimmer {
-        session_view::working::shimmer(s, p, group_label(g), HEADER, 0.0)
+        session_view::working::shimmer(s, p, group_label(g), HEADER)
     } else {
         text(group_label(g)).key("label").font(HEADER).color(p.muted).group_color(p.text)
     };
@@ -435,26 +445,15 @@ fn toggle_header(s: &App, p: &Pal, g: Group, open: bool, shimmer: bool) -> El {
                 .key("chevron")
                 .color(p.muted)
                 .group_color(p.text)
-                .rotate(if open { 0.0 } else { -std::f32::consts::FRAC_PI_2 }).mirror_in_rtl()
-                .rotate_motion(TURN),
+                .icon_rotation(if open { 0.0 } else { -std::f32::consts::FRAC_PI_2 }).mirror_in_rtl()
+                .motion(TURN),
         )
 }
 
 /// A ghost-muted, full-width Button with its label at the start (`w-full justify-start px-2`).
 fn ghost_button(p: &Pal, key: &str, label: &str) -> El {
-    row()
-        .key(key)
-        .role("button")
-        .label(label)
-        .h(28.0)
-        .w_full()
-        .px(8.0)
-        .gap(6.0)
-        .center_y()
-        .radius(6.0)
-        .focus_inset(p)
-        .hover(p.hover)
-        .press(p.pressed)
+    row().key(key).role("button").label(label).h(28.0).w_full().px(8.0).gap(6.0).center_y().radius(6.0)
+        .focus_inset(p).hover(p.hover).press(p.pressed)
         .child(text(label).font(BUTTON).color(p.muted))
 }
 
@@ -473,7 +472,7 @@ fn card(s: &App, p: &Pal, e: &Entry<'_>, in_shelf: bool, group: Group, card_epoc
         .min_w(0.0)
         .gap(8.0)
         .center_y()
-        .clip_soft(0.0)
+        .clip_x()
         .child(text(name.clone()).font(LINE).color(p.muted).shrink().min_w(0.0).truncate().dir(rune::Direction::Auto));
     if e.worktree {
         place = place.child(icon(&ic::OUTLINE_WORKTREE, 16.0).key("worktree").color(p.icon_muted).help(info.directory.clone()).help_side(rune::Side::Right));
@@ -491,18 +490,28 @@ fn card(s: &App, p: &Pal, e: &Entry<'_>, in_shelf: bool, group: Group, card_epoc
         InboxStatus::Ready => {}
         InboxStatus::Working => end = end.child(activity_ring(p)),
         status => {
-            let fill = match status {
-                InboxStatus::Approval | InboxStatus::Input => p.warning,
-                InboxStatus::Failed => p.danger,
-                _ => p.bg_accent,
+            use session_view::style::{DOT, Dot, status_dot};
+            let dot = match status {
+                InboxStatus::Approval | InboxStatus::Input => Dot::Attention,
+                InboxStatus::Failed => Dot::Failed,
+                _ => Dot::Unread,
             };
-            end = end.child(el().key("dot").size(7.0, 7.0).radius(3.5).fill(fill));
+            end = end.child(el().key("dot").child(status_dot(p, dot, DOT)));
         }
     }
-    if let Some(label) = age(e.status, e.since, *s.now_ms) {
+    let key = e.key();
+    if e.status == InboxStatus::Working {
+        if let Some(since) = e.since {
+            let (faint, locale) = (p.faint, opencode_i18n::locale().id());
+            end = end.child(rune::region_with(format!("age-{key}"), (since, faint, locale), || {
+                let min_ms = s.now_minute_ms();
+                let now = if min_ms.saturating_sub(since) >= 60_000 { min_ms } else { s.now_second_ms() };
+                text(age(InboxStatus::Working, Some(since), now).unwrap_or_default()).font(AGE).color(faint)
+            }));
+        }
+    } else if let Some(label) = age(e.status, e.since, s.now_minute_ms()) {
         end = end.child(text(label).key("age").font(AGE).color(p.faint));
     }
-    let key = e.key();
     let (id, menu_id) = (key.clone(), key.clone());
     let archived = info.archived.is_some();
     // `inbox.tsx` `InboxSessionCard`: a pinned session's pin after its title, muted.
@@ -533,7 +542,7 @@ fn card(s: &App, p: &Pal, e: &Entry<'_>, in_shelf: bool, group: Group, card_epoc
             if focused {
                 let order = crate::session::inbox::focus::visible_card_keys(s);
                 let _ = crate::session::inbox::focus::step(
-                    &mut s.sidebar_inbox.focus,
+                    &mut s.inbox_focus,
                     crate::session::inbox::focus::FocusEvent::Focused {
                         key: follow_key.clone(),
                         group,
@@ -556,7 +565,7 @@ fn card(s: &App, p: &Pal, e: &Entry<'_>, in_shelf: bool, group: Group, card_epoc
             let now_epoch = epoch(&now_items, &order);
             let now_order = crate::session::inbox::focus::visible_card_keys_from(&order, ui, &now_drafts);
             let effects = crate::session::inbox::focus::step(
-                &mut s.sidebar_inbox.focus,
+                &mut s.inbox_focus,
                 crate::session::inbox::focus::FocusEvent::Blurred {
                     key: &follow_key,
                     now_group,
@@ -582,12 +591,12 @@ fn card(s: &App, p: &Pal, e: &Entry<'_>, in_shelf: bool, group: Group, card_epoc
                 tx.focus(key, ring);
             }
         })
-        .on_press_tx(move |s: &mut App, tx: &mut Tx| {
-            if !tx.by_keys() { s.sidebar_inbox.focus.note_pointer(); }
+        .on_press(move |s: &mut App, tx: &mut Tx| {
+            if !tx.by_keys() { s.inbox_focus.note_pointer(); }
             s.open_inbox_session(&id, tx);
         })
         .on_secondary_press(move |s: &mut App, press: rune::PointerPress, tx: &mut Tx| {
-            s.sidebar_inbox.focus.note_pointer();
+            s.inbox_focus.note_pointer();
             open_menu(s, &menu_id, archived, press, tx);
         })
         .child(
@@ -603,10 +612,10 @@ fn card(s: &App, p: &Pal, e: &Entry<'_>, in_shelf: bool, group: Group, card_epoc
                 .children(pin),
         )
         .child(row().key("sub").w_full().h(16.0).pl(24.0).gap(8.0).center_y().children(server).child(place).child(end));
-    // The routed session's tab becomes this card as the layout switches, Settings open over it or
-    // not (`shell-active-{id}`): 28 tall in Side tabs, 54 here, on SETTLE; GLIDE from Top tabs.
+    // The routed session's tab becomes this card as the layout switches, Settings open or not
+    // (`tab_strip::active_flight`): 28 tall in Side tabs, 54 here; SETTLE, or GLIDE from Top tabs.
     if matches!(&*s.route, Route::Session { id: r, server } if server == e.server && s.root_of(r) == info.id) {
-        card = card.matched(format!("{}-{key}", super::tab_strip::ACTIVE)).matched_crop();
+        card = card.matched(super::tab_strip::active_flight(&key, in_shelf)).matched_crop();
         if let Some(spring) = s.switch_spring() {
             card = card.motion(spring);
         }
@@ -693,8 +702,7 @@ fn draft_card(s: &App, p: &Pal, tab: &crate::tabs::Tab) -> El {
     let selected = matches!(&*s.route, Route::Draft(id) if *id == tab.id);
     let project = (tab.server == crate::servers::runtime::current()).then(|| s.project_at(&tab.directory)).flatten();
     let name = project_or_dir(project, &tab.directory);
-    let words = s.draft_text(&tab.id).unwrap_or_default();
-    let title = words.trim().lines().next().filter(|l| !l.trim().is_empty()).map_or_else(|| t!("command.session.new").to_owned(), |l| l.trim().to_owned());
+    let title = crate::tabs::draft_title(s.draft_text(&tab.id).as_deref());
     let (open, menu) = (tab.uid(), tab.uid());
     let card = col()
         .key(format!("ib-{}", tab.id))
@@ -708,7 +716,7 @@ fn draft_card(s: &App, p: &Pal, tab: &crate::tabs::Tab) -> El {
         .focus_inset(p)
         .focusable(true)
         .focus_selected(selected)
-        .on_press_tx(move |s: &mut App, tx: &mut Tx| s.select_tab(&open, tx))
+        .on_press(move |s: &mut App, tx: &mut Tx| s.select_tab(&open, tx))
         .on_secondary_press(move |s: &mut App, press: rune::PointerPress, tx: &mut Tx| {
             let uid = menu.clone();
             tx.instant();
@@ -766,11 +774,11 @@ mod archived_peek_scene {
         let make = |id: &str, title: &str, updated: i64, archived: Option<i64>| SessionInfo {
             id: id.into(),
             title: title.into(),
-            directory: dir.clone(),
+            directory: opencode_kit::model::intern_directory(&dir),
             updated,
-            idle: Some(updated),
-            viewed: Some(updated),
-            archived,
+            idle: opencode_kit::model::OptTimestamp::some(updated),
+            viewed: opencode_kit::model::OptTimestamp::some(updated),
+            archived: opencode_kit::model::OptTimestamp::from_option(archived),
             ..SessionInfo::default()
         };
         *s.sessions = vec![make("ses_peek_active", "Active session", t0, None)];

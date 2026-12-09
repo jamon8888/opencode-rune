@@ -160,6 +160,12 @@ pub enum HistoryEvent<'a> {
     Landed { sent: &'a str, cursor: Option<String>, oldest: Option<Oldest>, added: usize },
     /// The history read for `sent` failed.
     Failed { sent: &'a str, now: Instant },
+    /// The history read for `sent` was rejected with `400 InvalidCursorError`. When `exhaust` is
+    /// false, the stale cursor is cleared so a cursor-less newest-page reload can re-seed history;
+    /// when `exhaust` is true, paging stops (`Exhausted`) so retries never loop.
+    InvalidCursor { sent: &'a str, exhaust: bool },
+    /// An in-flight history read for `sent` belonged to an older connection epoch and was discarded.
+    Discarded { sent: &'a str, now: Instant },
     /// The transcript was replaced by a newer read that does not adjoin what was loaded, leaving
     /// `cursor` above it (`None`: the start): older pages continue from there.
     Replaced { cursor: Option<String> },
@@ -180,11 +186,26 @@ pub enum HistoryEffect {
 const FIRST: usize = 80 - LATEST;
 
 impl History {
+    /// The pagination cursor currently held by this history state, if any.
+    pub fn cursor(&self) -> Option<&str> {
+        match self {
+            Self::Expanding { cursor, .. }
+            | Self::Filling { cursor, .. }
+            | Self::Idle { cursor, .. }
+            | Self::Loading { cursor, .. }
+            | Self::Failed { cursor, .. } => Some(cursor),
+            Self::Exhausted => None,
+        }
+    }
+
     pub fn step(state: Option<&History>, seq: &mut Seq, event: HistoryEvent<'_>) -> (Option<History>, Effects<HistoryEffect>) {
         use HistoryEffect::*;
         let keep = || state.cloned();
         match (state, event) {
             (_, HistoryEvent::Replaced { cursor }) => (Some(cursor.map_or(History::Exhausted, |cursor| History::Idle { cursor, oldest: None })), Effects::none()),
+            (Some(current), HistoryEvent::InvalidCursor { sent, exhaust }) if current.cursor() == Some(sent) => {
+                (exhaust.then_some(History::Exhausted), Effects::one(Repaint))
+            }
             (None, HistoryEvent::Latest { key, cursor, oldest, now }) => (
                 Some(History::Expanding { due: now + EXPAND_AFTER, key, cursor: cursor.to_owned(), oldest }),
                 Effects::one(WakeAfter(EXPAND_AFTER)),
@@ -205,6 +226,10 @@ impl History {
             (Some(History::Filling { cursor: expected, oldest, .. }), HistoryEvent::Failed { sent, now }) if sent == expected => (
                 Some(History::Failed { cursor: expected.clone(), oldest: oldest.clone(), until: now + COOLDOWN }),
                 Effects::two(Repaint, WakeAfter(COOLDOWN)),
+            ),
+            (Some(History::Filling { cursor: expected, oldest, .. }), HistoryEvent::Discarded { sent, now }) if sent == expected => (
+                Some(History::Filling { cursor: expected.clone(), oldest: oldest.clone(), attempt: seq.next(), at: now }),
+                Effects::two(Read { key: None, cursor: expected.clone(), limit: FIRST }, WakeAfter(LOAD_TIMEOUT)),
             ),
             (Some(History::Filling { cursor, oldest, at, .. }), HistoryEvent::Tick { now }) => {
                 let waited = now.saturating_duration_since(*at);
@@ -237,6 +262,10 @@ impl History {
             (Some(History::Loading { cursor: expected, oldest, .. }), HistoryEvent::Failed { sent, now }) if sent == expected => (
                 Some(History::Failed { cursor: expected.clone(), oldest: oldest.clone(), until: now + COOLDOWN }),
                 Effects::two(Repaint, WakeAfter(COOLDOWN)),
+            ),
+            (Some(History::Loading { cursor: expected, oldest, slow, .. }), HistoryEvent::Discarded { sent, now }) if sent == expected => (
+                Some(History::Loading { cursor: expected.clone(), oldest: oldest.clone(), attempt: seq.next(), at: now, slow: *slow }),
+                Effects::two(Read { key: None, cursor: expected.clone(), limit: OLDER }, WakeAfter(if *slow { LOAD_TIMEOUT } else { HOLD })),
             ),
             (Some(History::Loading { cursor, oldest, attempt, at, slow }), HistoryEvent::Tick { now }) => {
                 let waited = now.saturating_duration_since(*at);
@@ -341,6 +370,11 @@ impl Histories {
     /// Whether session `id` on `server` is actively awaiting a history read for `cursor`.
     pub fn awaits(&self, server: &str, id: &str, cursor: &str) -> bool {
         matches!(self.get(server, id), Some(History::Filling { cursor: c, .. } | History::Loading { cursor: c, .. }) if c == cursor)
+    }
+
+    /// Whether session `id` on `server` currently holds `cursor` in any non-exhausted state.
+    pub fn has_cursor(&self, server: &str, id: &str, cursor: &str) -> bool {
+        self.get(server, id).and_then(History::cursor) == Some(cursor)
     }
 
     pub fn step(&mut self, server: &str, id: &str, event: HistoryEvent<'_>) -> Effects<HistoryEffect> {

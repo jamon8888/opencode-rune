@@ -142,7 +142,7 @@ fn build_menu(s: &dyn SettingsHost) -> Menu {
         .item(Item::new("", t!("settings.models.titleModel.automatic")).checked(current.is_empty()));
 
     // Allow picking any connected model for title generation, even ones hidden from the primary coding picker.
-    let mut models: Vec<&Model> = s.models().iter().filter(|m| m.speed.is_none()).collect();
+    let mut models: Vec<&Model> = s.models().iter().collect();
     let rank = |m: &Model| match POPULAR.iter().position(|p| *p == m.provider) {
         Some(at) => (at, String::new()),
         None => (POPULAR.len(), m.group.to_lowercase()),
@@ -161,7 +161,7 @@ fn build_menu(s: &dyn SettingsHost) -> Menu {
     }
 
     for (provider, items) in groups {
-        let group_label = items.first().map_or_else(|| provider.clone(), |m| m.group.clone());
+        let group_label = items.first().map_or_else(|| provider.clone(), |m| m.group.to_string());
         let mut sub = Menu::new(group_label.clone());
         for m in items {
             let base = format!("{}/{}", m.provider, m.id);
@@ -192,7 +192,7 @@ pub fn section<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal) -> El {
     let selected = parsed.as_ref().and_then(|r| {
         s.models()
             .iter()
-            .find(|m| m.speed.is_none() && m.provider == r.provider_id && m.id == r.model_id)
+            .find(|m| m.provider == r.provider_id && m.id == r.model_id)
     });
     let label_text = if current.is_empty() {
         t!("settings.models.titleModel.automatic").to_owned()
@@ -207,7 +207,7 @@ pub fn section<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal) -> El {
     let mut trigger_label = row().center_y().gap(4.0).shrink().min_w(0.0);
     if let Some(m) = selected {
         trigger_label = trigger_label
-            .child(text(m.group.clone()).font(CTRL).color(p.faint).truncate())
+            .child(text(m.group.to_string()).font(CTRL).color(p.faint).truncate())
             .child(text("/").font(CTRL).color(p.faint));
     }
     trigger_label = trigger_label.child(text(label_text).font(CTRL).color(p.text).truncate());
@@ -253,7 +253,7 @@ pub fn section<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal) -> El {
             .focus_default(p)
             .hover(p.layer2)
             .press(p.pressed)
-            .on_press_tx(|s: &mut H, tx: &mut Tx| {
+            .on_press(|s: &mut H, tx: &mut Tx| {
                 tx.instant();
                 select(s, String::new());
             })

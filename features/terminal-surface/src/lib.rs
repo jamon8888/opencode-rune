@@ -8,9 +8,11 @@ pub mod calls;
 pub mod draw;
 pub mod find;
 pub mod grid;
+pub mod idle_detach;
 pub mod input;
 pub mod integration;
 pub mod links;
+pub mod memory;
 pub mod menu;
 pub mod mount;
 pub mod narrow;
@@ -37,9 +39,10 @@ use rune::{Drag, KeyEvent, PointerPress, TextEdit, TextStyle, Tx};
 use rune_knobs::{Group, Knob, Knobs};
 use serde_json::Value;
 use opencode_ui::palette::Pal;
-use terminal::{StreamHandle, TerminalSession, TerminalTheme};
+use terminal::{StreamHandle, TerminalTheme};
 
 pub use grid::set_custom_font;
+pub use idle_detach::{DetachedSession, IDLE_DETACH_SECS, MAX_MOUNTED_BG_WORKSPACES, TabSession};
 pub use ops::{
     active_terminal_workspace_key, adopt_terminal, apply_reply, close_terminal_tab,
     ensure_workspace_ready, execute_job, focus_terminal_surface, insert_stream_terminal,
@@ -85,7 +88,7 @@ pub const TERM_SIZE: Knob = Knob::new("Font size", 11.0, 18.0, 14.0)
 
 pub const TERMINAL_KNOBS: &[Knob] = &[TERM_FONT, TERM_SIZE];
 
-/// Knob group registered by the host app in its `⌘⇧K` tuning panel.
+/// Knob group registered by the host app in its `⌥⇧⌘K` tuning panel.
 pub const TERMINAL_GROUP: Group = Group::new("Terminal", "terminal", TERMINAL_KNOBS);
 
 /// Target pane slot inside a session's side/split/bottom regions.
@@ -244,6 +247,8 @@ impl Bell {
     }
 }
 
+/// Seconds of terminal inactivity after which cursor blinking rests solid (matches Rune's `CaretBlink`).
+pub const BLINK_IDLE_SECS: f64 = 60.0;
 /// Phase-locked cursor blink: `epoch` anchors the 0.5 s cadence; the variant records the last
 /// phase observed by polling so each half-period edge triggers one redraw.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -273,7 +278,8 @@ impl CursorBlink {
         match self { Self::Lit { epoch } | Self::Dim { epoch } => epoch }
     }
 
-    pub fn is_lit(self, clock: f64) -> bool { ((clock - self.epoch()).max(0.0) % 1.0) < 0.5 }
+    pub fn is_resting(self, clock: f64) -> bool { (clock - self.epoch()).max(0.0) >= BLINK_IDLE_SECS }
+    pub fn is_lit(self, clock: f64) -> bool { self.is_resting(clock) || ((clock - self.epoch()).max(0.0) % 1.0) < 0.5 }
 
     pub fn next_edge(self, clock: f64) -> Duration {
         let dt = (clock - self.epoch()).max(0.0);
@@ -290,9 +296,11 @@ impl CursorBlink {
             }
             BlinkEvent::Tick { now } => {
                 let epoch = self.epoch();
-                let next = if self.is_lit(now) { Self::Lit { epoch } } else { Self::Dim { epoch } };
+                let resting = self.is_resting(now);
+                let next = if resting || self.is_lit(now) { Self::Lit { epoch } } else { Self::Dim { epoch } };
                 let flipped = next != *self;
                 *self = next;
+                if resting { return if flipped { Effects::one(BlinkEffect::Redraw) } else { Effects::none() }; }
                 let wake = self.next_edge(now);
                 if flipped { Effects::two(BlinkEffect::Redraw, BlinkEffect::Wake(wake)) } else { Effects::one(BlinkEffect::Wake(wake)) }
             }
@@ -375,7 +383,7 @@ pub struct TerminalTab {
     pub title: String,
     pub title_number: usize,
     pub custom_title: bool,
-    pub session: TerminalSession,
+    pub session: TabSession,
     pub backend: TabBackend,
     pub scroll_px_accum: f32,
     pub drag: mount::TextDrag,
@@ -410,6 +418,9 @@ impl TerminalTab {
 
     /// Asks the session for the pane's grid when it changed (the worker debounces it).
     pub fn ensure_fit(&self, cols: u16, rows: u16, cw_px: u32, ch_px: u32) {
+        if !self.session.is_attached() {
+            return;
+        }
         let next = mount::Fit::Fitted { cols, rows, cell_px: (cw_px, ch_px) };
         if self.fit.get() != next {
             self.fit.set(next);
@@ -429,6 +440,8 @@ pub struct TerminalWorkspace {
     pub failure: Option<String>,
     /// The server call these terminals wait for (`calls`).
     pub call: calls::Call,
+    /// Explicit active/hidden residency on `host.clock()` for background idle-detachment.
+    pub(crate) activity: idle_detach::WorkspaceActivity,
 }
 
 impl TerminalWorkspace {
@@ -448,6 +461,7 @@ impl TerminalWorkspace {
     }
 }
 
+#[derive(Default)]
 pub struct TerminalPane {
     pub workspaces: HashMap<String, TerminalWorkspace>,
     pub stored: HashMap<String, StoredWorkspace>,
@@ -481,31 +495,10 @@ pub struct TerminalPane {
     /// Each server's own shell (by its address), once a terminal with marks needed it;
     /// `None` when it couldn't be told.
     pub server_shells: RefCell<HashMap<String, Option<String>>>,
-}
-
-impl Default for TerminalPane {
-    fn default() -> Self {
-        Self {
-            workspaces: HashMap::new(),
-            stored: HashMap::new(),
-            saved: persist::Saved::default(),
-            lru_order: Vec::new(),
-            blink: CursorBlink::default(),
-            bell: Bell::default(),
-            last_theme: None,
-            painted_dark: Cell::new(None),
-            dirty_flag: Arc::new(AtomicBool::new(false)),
-            story: StoryStage::default(),
-            renaming: rename::Renames::default(),
-            connections: 0,
-            spare_field: TextEdit::default(),
-            focus_claim: FocusClaim::default(),
-            asked: None,
-            pending_paste: None,
-            pending_osc8: None,
-            server_shells: RefCell::new(HashMap::new()),
-        }
-    }
+    /// Explicit idle-trim state for hidden `GRID_ROWS` caches.
+    pub(crate) grid_trim: memory::GridTrim,
+    /// Explicit idle-detach scheduler for cold background `PersistentPty` workspaces.
+    pub(crate) idle_detach: idle_detach::IdleDetach,
 }
 
 impl TerminalPane {
@@ -522,7 +515,11 @@ impl TerminalPane {
         self.lru_order.push(key.to_owned());
         while self.lru_order.len() > MAX_TERMINAL_WORKSPACES {
             let oldest = self.lru_order.remove(0);
-            self.workspaces.remove(&oldest);
+            if let Some(ws) = self.workspaces.remove(&oldest) {
+                for tab in &ws.tabs {
+                    grid::evict_tab_rows(&tab.id);
+                }
+            }
             self.stored.remove(&oldest);
         }
     }
@@ -601,7 +598,7 @@ pub trait TerminalSurfaceHost: opencode_kernel::AppEnv + opencode_kernel::AppFee
     }
     /// Resolves the [`TerminalTheme`] for `dark` appearance.
     fn terminal_theme(&self, dark: bool) -> TerminalTheme {
-        theme_from_pal(opencode_ui::palette::pal(dark))
+        theme_from_pal(&opencode_ui::palette::pal(dark))
     }
     /// macOS: treat Option as Meta (`Esc` + key) inside the terminal.
     fn terminal_option_meta(&self) -> bool {
@@ -651,6 +648,10 @@ pub trait TerminalSurfaceHost: opencode_kernel::AppEnv + opencode_kernel::AppFee
     }
     /// Background-thread batch writer used by debounced terminal persistence (`persist::flush`).
     fn terminal_storage_writer(&self) -> Option<persist::StorageBatchWriter> {
+        None
+    }
+    /// Background-thread row reader used on demand to preserve persisted VT buffers on fallback paths.
+    fn terminal_storage_reader(&self) -> Option<persist::StorageRowReader> {
         None
     }
 

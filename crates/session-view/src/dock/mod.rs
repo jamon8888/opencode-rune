@@ -10,6 +10,7 @@ use crate::composer::ComposerHost;
 use crate::focus::FocusExt;
 use crate::palette::{Elevate as _, Pal};
 
+pub mod compact;
 pub mod knobs;
 pub mod permission;
 pub mod question;
@@ -27,6 +28,11 @@ pub trait DockHost: ComposerHost {
     fn dock_pending(&self, id: &str) -> Vec<Pending>;
     /// Session `id`'s parent, when it's a subagent.
     fn dock_parent(&self, id: &str) -> Option<String>;
+    /// Display label for session `id` (title, else agent name), shown on the permission dock when
+    /// a subagent raised the request.
+    fn dock_session_label(&self, _id: &str) -> Option<String> {
+        None
+    }
     /// Whether permissions are answered without asking.
     fn dock_auto_accept(&self) -> bool {
         false
@@ -88,6 +94,9 @@ pub fn shown<S: DockHost>(s: &S) -> Option<String> {
 /// A dock (a question or a permission) opened or closed: the surface springs to its new face,
 /// the timeline pinned above it rides its top edge, and the composer gets the keyboard back.
 pub fn morph<S: DockHost>(s: &mut S, tx: &mut Tx) {
+    // Requests arrive in a poll: selecting a curve alone leaves that commit unprompted.
+    // Deliberately morph questions too; session-composer-region.tsx snaps that face only.
+    tx.animated();
     tx.motion_curve(knobs::morph(s.knobs()));
     tx.follow_edge();
     if shown(s).is_none() {
@@ -97,7 +106,9 @@ pub fn morph<S: DockHost>(s: &mut S, tx: &mut Tx) {
     } else {
         // The dock replaces the composer (`session-composer-region.tsx` unmounts the composer while
         // `blocked()`), so the hidden editor must not retain focus and intercept Escape/Stop.
+        let from_composer = s.composer_edit().focused;
         s.composer_edit_mut().focused = false;
+        question::focus_on_morph(s, from_composer, tx);
     }
 }
 
@@ -105,7 +116,7 @@ pub fn morph<S: DockHost>(s: &mut S, tx: &mut Tx) {
 /// fades out quickly, the one that arrives rises and fades up with the morph. The morph is
 /// shared by opening and closing, so the dock leaves the way it came.
 pub fn face_transition(k: &rune_knobs::Knobs) -> Transition {
-    Transition::asymmetric(Transition::offset(0.0, k.get(&knobs::FACE_RISE)).combined(Transition::opacity()), Transition::opacity())
+    Transition::asymmetric(Transition::offset(0.0, knobs::value(k, &knobs::FACE_RISE)).combined(Transition::opacity()), Transition::opacity())
         .springs(SpringPair { enter: knobs::spring(k, &knobs::FACE_IN), exit: knobs::spring(k, &knobs::FADE_OUT) })
 }
 
@@ -121,7 +132,7 @@ pub enum Variant {
     Contrast,
 }
 
-/// `button-v2` at size large.
+/// `button-v2` at normal dock scale (`28 pt` height, matching the composer toolbar).
 pub fn button(p: &Pal, key: &str, label: &str, variant: Variant, hint: Option<&str>, live: bool) -> El {
     let (fill, fg) = match variant {
         Variant::Ghost => (Color::TRANSPARENT, p.text),
@@ -137,8 +148,8 @@ pub fn button(p: &Pal, key: &str, label: &str, variant: Variant, hint: Option<&s
         .key(key)
         .role("button")
         .label(label.to_owned())
-        .h(32.0)
-        .px(15.0)
+        .h(28.0)
+        .px(12.0)
         .gap(6.0)
         .center_y()
         .radius(6.0)

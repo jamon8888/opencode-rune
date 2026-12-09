@@ -73,6 +73,18 @@ impl WireError {
         matches!(&self.kind, WireKind::Status { tag: Some(t), .. } if t == "SkillLoadError")
     }
 
+    /// Structured `InvalidCursorError` (HTTP 400) returned when a pagination cursor is stale or
+    /// malformed (e.g. after a session revert or compaction removed its anchor).
+    pub fn is_invalid_cursor_error(&self) -> bool {
+        match &self.kind {
+            WireKind::Status { status: 400, tag: Some(t), .. } if t == "InvalidCursorError" => true,
+            WireKind::Status { status: 400, message: Some(m), .. } => {
+                m.to_ascii_lowercase().contains("invalid cursor")
+            }
+            _ => false,
+        }
+    }
+
     /// Whether the call certainly never reached OpenCode: no connection was made, or OpenCode
     /// refused it (a 4xx or a pre-admission `SkillLoadError`). A timeout, a dropped connection or
     /// any other 5xx may have arrived.
@@ -250,7 +262,7 @@ pub(crate) fn transport(e: ureq::Error) -> WireKind {
 pub(crate) fn explanation(content_type: &str, body: &[u8]) -> (Option<String>, Option<String>) {
     let text = String::from_utf8_lossy(&body[..body.len().min(64 << 10)]);
     if is_json(content_type) {
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { return (None, None) };
+        let Ok(v) = crate::json::from_str::<serde_json::Value>(&text) else { return (None, None) };
         let tag = v["_tag"].as_str().or_else(|| v["name"].as_str()).or_else(|| v["error"]["code"].as_str()).map(str::to_owned);
         let mut message = [&v["message"], &v["error"]["message"], &v["data"]["message"], &v["error"]]
             .into_iter()

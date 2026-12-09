@@ -238,6 +238,11 @@ pub trait FilesHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback {
         let _ = abs_path;
     }
 
+    /// Structural visibility stamp covering active/visible file tabs, side/bottom/narrow
+    /// state, and session/server routing so quiet `poll_files` frames do zero allocations.
+    fn visibility_stamp(&self) -> Option<u64> {
+        None
+    }
     /// Whether the side panel region is currently open.
     fn side_open(&self) -> bool {
         false
@@ -253,6 +258,14 @@ pub trait FilesHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback {
     /// Returns `(session_id, Some(file_path) | None /* file:open */)` when a `file:*` tab is active & visible.
     fn active_file_tab(&self) -> Option<(String, Option<String>)> {
         None
+    }
+    /// Returns `(session_id, file_path)` for every concrete `file:` tab currently visible on
+    /// screen across all open panes (`Side`, `Split`, `Bottom`, and narrow Files view).
+    fn visible_file_tabs(&self) -> Vec<(String, String)> {
+        self.active_file_tab()
+            .and_then(|(sid, path)| Some((sid, path?)))
+            .into_iter()
+            .collect()
     }
     /// Returns the session whose workspace file tree is currently visible on screen
     /// (wide Files tab with its sidebar open or `file:open` launcher, or narrow Files tree view).

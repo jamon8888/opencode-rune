@@ -7,9 +7,11 @@
 //! reveal, Working/Copy/Interrupted tail), linear bottom fade, two-layer live overlay scroll bar,
 //! and "Jump to latest", with no OpenCode (Rune)-only shell or side-panel assumptions inside.
 
+#![forbid(unsafe_code)]
+
 pub use opencode_runtime::detail;
 pub use opencode_ui::keymap::base as keymap;
-pub use opencode_ui::{dialog, focus, inline, odometer, palette, roll, scroller, sheet, themes};
+pub use opencode_ui::{dialog, focus, inline, keycap, odometer, palette, portal, roll, scroller, sheet, themes};
 
 pub mod activity;
 pub mod agent_start;
@@ -41,14 +43,23 @@ pub mod sources_chip;
 pub mod story;
 pub mod style;
 pub mod subagent_card;
+mod table_fmt;
 pub mod timeline;
 pub mod title;
 pub mod tools;
-pub mod traits;
 pub mod turn_diff;
 pub mod turn_errors;
 pub mod turns;
 pub mod usage;
+pub use timeline::user_markdown;
+
+/// Trims UI-thread timeline and tool TLS caches to active session(s) (`keep_sessions`), shrinking
+/// map/buffer capacities while keeping active sessions warm for 0 ms resume.
+/// Pass `full_rest = true` on `App::on_rest` idle passes and `false` on periodic maintenance.
+pub fn trim_caches_at_rest(keep_sessions: Option<&[&str]>, full_rest: bool) {
+    timeline::rest_trim(keep_sessions, full_rest);
+    tools::rest_trim(keep_sessions, full_rest);
+}
 pub mod user_parts;
 pub mod user_quotes;
 pub mod working;
@@ -59,8 +70,6 @@ use opencode_kit::client::Request;
 use opencode_kit::model::{Inbox, InboxItem, ModelRef, ToolStatus, Transcript};
 use rune::{Cx, El, ScrollPos, SelectionChange, TextHighlight, Tx, Waker};
 use rune_knobs::Knobs;
-
-pub use traits::{TimelineActions, TimelineClock, TimelineStateAccess, TranscriptSource};
 
 /// Bundled per-window state for a host that embeds a session timeline.
 #[derive(Default)]
@@ -117,8 +126,19 @@ pub trait TimelineHost: Sized + 'static {
     fn display_hz(&self) -> Option<f64> {
         None
     }
+    /// Raw wall-clock snapshot, without a reactive subscription. Labels use the coarse clocks.
     fn now_ms(&self) -> i64 {
         0
+    }
+    /// Explicit non-subscribing read, also for hosts whose legacy `now_ms` still tracks reads.
+    fn now_ms_untracked(&self) -> i64 {
+        self.now_ms()
+    }
+    fn now_minute_ms(&self) -> i64 {
+        self.now_ms().div_euclid(60_000) * 60_000
+    }
+    fn now_second_ms(&self) -> i64 {
+        self.now_ms().div_euclid(1_000) * 1_000
     }
     fn reduced_motion(&self) -> bool {
         false
@@ -127,8 +147,19 @@ pub trait TimelineHost: Sized + 'static {
     fn smooth_timeline(&self) -> bool {
         false
     }
+    /// Settings › Experimental › Timeline icon tiles: draw standalone subagents, background
+    /// scripts, shells, and notices on unified 22 pt outline icon tiles.
+    fn timeline_tiles(&self) -> bool {
+        false
+    }
 
     fn active_session_id(&self) -> Option<&str>;
+    /// Whether `active_session_id()`'s timeline is currently visible on screen (not covered by a
+    /// full-page surface such as Settings), so streaming pacers pause wakes and snap unwatched
+    /// bytes cleanly while occluded.
+    fn is_timeline_visible(&self) -> bool {
+        true
+    }
     fn transcript(&self, _session: &str) -> Option<&Transcript> {
         None
     }
@@ -146,6 +177,11 @@ pub trait TimelineHost: Sized + 'static {
     /// span's messages are compared.
     fn transcript_changed_from(&self, _session: &str, _since: u64) -> Option<usize> {
         None
+    }
+    /// Stable identity of the host's active transcript store (e.g. a per-server `Tracked` cell id),
+    /// disambiguating thread-local session caches across servers that share a session id.
+    fn transcript_source_id(&self) -> u64 {
+        0
     }
     fn session_directory(&self, _session: &str) -> Option<&str> {
         None
@@ -195,6 +231,12 @@ pub trait TimelineHost: Sized + 'static {
 
     fn is_session_live(&self, session: &str) -> bool {
         Self::with_transcript(self, session, Transcript::busy).unwrap_or(false)
+    }
+    /// Whether `session`'s own server execution is currently active (matching official
+    /// `data.session.status(id) === "running"`), excluding undelivered local inbox prompts and
+    /// descendant subagents.
+    fn is_session_executing(&self, session: &str) -> bool {
+        !self.is_session_stopped(session) && self.is_session_live(session)
     }
     fn is_session_stopped(&self, _session: &str) -> bool {
         false
@@ -311,9 +353,10 @@ pub trait TimelineHost: Sized + 'static {
     fn reply_link_help(_url: &str) -> Option<String> {
         None
     }
-    /// The inline code in finished reply `body` that names a file the host found, which draws as
-    /// a link (Desktop's `markInlineCode`); `None` while there is none or the reply streams.
-    fn code_links(&self, _body: &str, _live: bool) -> Option<std::rc::Rc<std::collections::HashSet<String>>> {
+    /// The inline code in finished reply `body` that names a file the host found, mapped to an
+    /// optional hover tooltip shown when the resolved target differs from what was written
+    /// (Desktop's `markInlineCode`); `None` while there is none or the reply streams.
+    fn code_links(&self, _body: &str, _live: bool) -> Option<std::rc::Rc<std::collections::HashMap<String, Option<String>>>> {
         None
     }
     /// Changes whenever a [`TimelineHost::code_links`] answer may have, so rows with code build again.
@@ -339,11 +382,6 @@ pub trait TimelineHost: Sized + 'static {
     fn switch_model(&mut self, _tx: &mut Tx) {}
     /// Returns focus to the composer after a keyboard-triggered Jump to latest (`virtualizer.tsx:1171`).
     fn focus_composer(&mut self, _tx: &mut Tx) {}
-    /// A move from `previous` to `model` that changed the model's speed, not the model: the
-    /// speed it moved to, none for its standard one (`pickers::Pickers::speed_switch`).
-    fn model_speed_switch(&self, _model: &ModelRef, _previous: &ModelRef) -> Option<Option<String>> {
-        None
-    }
     fn model_name(&self, model: &ModelRef) -> String {
         if model.id.is_empty() {
             model.provider.clone()
@@ -379,6 +417,15 @@ pub trait TimelineHost: Sized + 'static {
     }
     fn subagent_run(&self, _parent: &str, _call: &str, _child: Option<&str>, status: &ToolStatus) -> subagent_card::Run {
         subagent_card::Run::from_status(status)
+    }
+    /// Whether child session `child` (or a subagent below it) has an open permission or question
+    /// waiting on the user.
+    fn subagent_waiting(&self, _child: &str) -> bool {
+        false
+    }
+    /// Whether background shell `shell` is currently running on the server.
+    fn shell_running(&self, _shell: &str) -> bool {
+        false
     }
     fn prefetch_subagent(&self, _child: &str) {}
     fn open_subagent(&mut self, _parent: &str, _child: &str, _title: &str, _agent: &str, _tx: &mut Tx) {}
@@ -475,6 +522,9 @@ pub trait TimelineHost: Sized + 'static {
     /// (OpenCode (Rune)'s "Move to background" hint).
     fn turn_tail_extra(&self, _p: &palette::Pal, _session: &str, _lane: bool) -> Option<El> {
         None
+    }
+    fn turn_tail_extra_version(&self, _session: &str) -> u64 {
+        0
     }
     /// Extra elements rendered beneath an assistant turn's footer (`session.message.footer`).
     fn message_footer(&self, _p: &palette::Pal, _info: &timeline::MessageFooterInfo<'_>) -> Vec<El> {
@@ -595,12 +645,18 @@ pub fn poll<S: TimelineHost>(s: &mut S, now: f64, tx: &mut Tx) -> bool {
 /// (only those: `rune_kit::math::version`) swap from the code fallback to the rendered equation
 /// without waiting for user input.
 pub fn poll_math<S: TimelineHost>(s: &S) -> bool {
-    s.math_client().is_some_and(rune_kit::math::Client::changed)
+    let changed = s.math_client().is_some_and(rune_kit::math::Client::changed);
+    if changed {
+        timeline::note_math_changed();
+    }
+    changed
 }
 
-/// All ⌘⇧K knob groups owned by `session-view`.
+/// All ⌥⇧⌘K knob groups owned by `session-view`.
 pub const KNOB_GROUPS: &[rune_knobs::Group] = &[
     knobs::TIMELINE_GROUP,
+    knobs::TILES,
+    knobs::TABLES,
     disclosure::GROUP,
     knobs::WORKING,
     compaction::GROUP,

@@ -1,7 +1,12 @@
 //! Linear-masked vertical word drum: new text rises from below, old text exits through the
-//! top, both at 100% opacity, softened strictly by a tight `clip_fade_linear` window whose
-//! vertical ramps live in `WORD_PAD` (3 pt above and below the line box) and whose trailing
-//! horizontal ramp lives in `EDGE_X` (12 pt trailing padding).
+//! top, both at 100% opacity, feathered by a `clip_fade_linear` window whose vertical ramps
+//! live in `WORD_PAD` (8 pt above and below the line box) and whose trailing horizontal ramp
+//! lives in `EDGE_X` (12 pt trailing padding). Faces sit one line plus one pad apart, so the
+//! face before rests just past the top ramp's clear end and the next just past the bottom's.
+//!
+//! The live face keeps one key (`{key}.live`) as the words change: it moves to the new face's
+//! place at once and the outgoing words take a fresh node. Whatever runs inside the live face
+//! (a shimmer's loops) carries on across a change instead of starting over.
 //!
 //! Width springs directly to the new text's width on the same frame the reel starts rolling
 //! (`SLIDE` + `width_leads`). The reel runs on an interruptible `Live<[f32; 2]>` track so
@@ -84,18 +89,22 @@ fn prefix_related(old: &str, new: &str) -> bool {
 
 /// Linear-masked vertical word drum builder.
 type FaceFn<'a> = &'a dyn Fn(&str, bool) -> El;
+type MeasureFn<'a> = &'a dyn Fn(&str) -> f32;
 
 pub struct Drum<'a> {
     key: String,
     text: String,
+    label: Option<String>,
     font: TextStyle,
     color: Color,
     lead: f32,
+    edge_x: f32,
     delay: f32,
     extend: bool,
     shrink: bool,
     reduced: bool,
     face: Option<FaceFn<'a>>,
+    measure: Option<MeasureFn<'a>>,
 }
 
 impl<'a> Drum<'a> {
@@ -103,15 +112,37 @@ impl<'a> Drum<'a> {
         Self {
             key: key.into(),
             text: text.into(),
+            label: None,
             font,
             color,
             lead: 0.0,
+            edge_x: EDGE_X,
             delay: 0.0,
             extend: false,
             shrink: false,
             reduced: false,
             face: None,
+            measure: None,
         }
+    }
+
+    /// Trailing horizontal linear-fade ramp width in points (defaults to `EDGE_X`; pass the
+    /// gap to the next inline sibling so a shrinking/growing fade finishes before it).
+    pub fn edge_x(mut self, px: f32) -> Self {
+        self.edge_x = px.max(0.0);
+        self
+    }
+
+    /// Explicit accessibility label when `text` encodes structured fields.
+    pub fn label(mut self, label: impl Into<String>) -> Self {
+        self.label = Some(label.into());
+        self
+    }
+
+    /// Custom natural-width measurement `|words| -> f32` matching [`Self::face`].
+    pub fn measure(mut self, f: MeasureFn<'a>) -> Self {
+        self.measure = Some(f);
+        self
     }
 
     /// Leading gap (points) inside the cell that opens and closes smoothly with the drum
@@ -155,17 +186,54 @@ impl<'a> Drum<'a> {
 
     pub fn build(self) -> El {
         let line = self.font.line_px();
-        let pitch = line + 2.0 * WORD_PAD;
-        let text_w = if self.text.is_empty() {
-            0.0
-        } else {
-            rune::text::measure(&self.text, &[], self.font, None).0
+        if self.reduced {
+            DRUMS.with(|cell| {
+                cell.borrow_mut().drums.remove(&self.key);
+            });
+            let face_el = match self.face {
+                Some(render) => render(&self.text, true),
+                None => {
+                    let t = text(self.text.clone()).key("a").font(self.font).color(self.color);
+                    let t = if self.shrink { t.shrink().min_w(0.0).truncate_fade() } else { t };
+                    let label = row().key("label").min_w(0.0).h(line).center_y().child(t);
+                    if self.shrink { label.shrink() } else { label }
+                }
+            };
+            let lead = if self.text.is_empty() { 0.0 } else { self.lead };
+            let a11y_label = self.label.unwrap_or(self.text);
+            let mut slot = row()
+                .key(self.key)
+                .role("text")
+                .label(a11y_label)
+                .h(line)
+                .pl(lead)
+                .center_y()
+                .child(face_el);
+            if self.shrink {
+                slot = slot.shrink().min_w(0.0);
+            }
+            return slot;
+        }
+        let measure_words = |words: &str| -> f32 {
+            if words.is_empty() {
+                0.0
+            } else if let Some(m) = self.measure {
+                m(words)
+            } else {
+                rune::text::measure(words, &[], self.font, None).0
+            }
         };
+        // The window is the line with a feather above and below; faces sit a line and a feather
+        // apart, so a resting neighbour lies wholly in the clear part outside the window.
+        let window = line + 2.0 * WORD_PAD;
+        let pitch = line + WORD_PAD;
+        let edge_x = self.edge_x;
+        let text_w = measure_words(&self.text);
         let content_w = if self.text.is_empty() { 0.0 } else { self.lead + text_w };
-        // Rune uses border-box sizing: include pl(1) + pr(EDGE_X) in the box width so
-        // ml(-1) + mr(-EDGE_X) yield an exact layout advance of `content_w` and the trailing
+        // Rune uses border-box sizing: include pl(1) + pr(edge_x) in the box width so
+        // ml(-1) + mr(-edge_x) yield an exact layout advance of `content_w` and the trailing
         // linear fade ramp sits 100% outside settled text.
-        let slot_w = content_w + 1.0 + EDGE_X;
+        let slot_w = content_w + 1.0 + edge_x;
 
         let (faces, target, base, reel) = DRUMS.with(|cell| {
             let mut store = cell.borrow_mut();
@@ -177,7 +245,7 @@ impl<'a> Drum<'a> {
             let mut next = (*previous).clone();
             next.used = tick;
 
-            if !next.seen || self.reduced {
+            if !next.seen {
                 next.seen = true;
                 next.target = 0;
                 next.base = 0;
@@ -210,9 +278,7 @@ impl<'a> Drum<'a> {
             out
         });
 
-        let reel_anim = if self.reduced {
-            Anim::INSTANT
-        } else if self.delay > 0.0 {
+        let reel_anim = if self.delay > 0.0 {
             Anim::from(ROLL).delay(self.delay)
         } else {
             Anim::from(ROLL)
@@ -220,11 +286,14 @@ impl<'a> Drum<'a> {
 
         let mut strip = el()
             .key(format!("{}.reel", self.key))
-            .pin(Some(1.0), Some(0.0), Some(EDGE_X), None)
-            .h(pitch)
+            .pin(Some(1.0), Some(0.0), Some(edge_x), None)
+            .h(window)
             .frame_motion(Anim::INSTANT)
             .live_offset(reel.smooth_with(reel_anim))
             .transition(Transition::identity());
+        if opencode_i18n::direction() == opencode_i18n::Direction::Rtl {
+            strip = strip.ride_trailing();
+        }
 
         for (p, words) in &faces {
             let is_live = *p == target;
@@ -232,49 +301,45 @@ impl<'a> Drum<'a> {
                 Some(render) => render(words, is_live),
                 None => {
                     let t = text(words.clone()).key("a").font(self.font).color(self.color);
-                    let t = if self.shrink { t.shrink().min_w(0.0).truncate_fade() } else { t };
                     row().key("label").w_full().min_w(0.0).h(line).center_y().child(t)
                 }
             };
             let face_y = (*p - base) as f32 * pitch + WORD_PAD;
-            let face_box = if self.shrink {
-                row()
-                    .key(format!("{}.f{p}", self.key))
-                    .pin(Some(self.lead), Some(face_y), Some(0.0), None)
-                    .h(line)
-                    .center_y()
-                    .transition(Transition::none())
-                    .child(face_el)
-            } else {
-                let fw = if words.is_empty() { 0.0 } else { rune::text::measure(words, &[], self.font, None).0 };
-                row()
-                    .key(format!("{}.f{p}", self.key))
-                    .absolute(self.lead, face_y)
-                    .w(fw)
-                    .h(line)
-                    .center_y()
-                    .transition(Transition::none())
-                    .child(face_el)
-            };
+            let face_key = if is_live { format!("{}.live", self.key) } else { format!("{}.f{p}", self.key) };
+            // Keep each face at its own natural width (`fw`) even when `slot` shrinks: `slot` owns
+            // the trailing `clip_fade_linear` mask, so an outgoing wider face wipes smoothly as
+            // `slot` glides narrower instead of snapping to the new target width on frame 0.
+            let fw = measure_words(words);
+            let face_box = row()
+                .key(face_key)
+                .absolute(self.lead, face_y)
+                .w(fw)
+                .h(line)
+                .center_y()
+                .transition(Transition::none())
+                // The live face jumps to its new place with the words; the reel rolls it.
+                .instant_changes()
+                .child(face_el);
             strip = strip.child(face_box);
         }
 
+        let a11y_label = self.label.unwrap_or(self.text);
         let mut slot = row()
             .key(self.key)
             .role("text")
-            .label(self.text)
+            .label(a11y_label)
             .w(slot_w)
-            .h(pitch)
+            .h(window)
             .mt(-WORD_PAD)
             .mb(-WORD_PAD)
             .pl(1.0)
             .ml(-1.0)
-            .pr(EDGE_X)
-            .mr(-EDGE_X)
+            .pr(edge_x)
+            .mr(-edge_x)
             .motion(SLIDE)
             .width_leads()
             .animated_changes()
-            .clip_fade_linear(0.0, WORD_PAD, EDGE_X, WORD_PAD)
+            .clip_fade_linear(0.0, WORD_PAD, edge_x, WORD_PAD)
             .child(strip);
 
         if self.shrink {

@@ -38,23 +38,34 @@ impl PickerHost for App {
     }
     fn picker_running(&self) -> Option<Selection> {
         let Route::Session { id, .. } = &*self.route else { return None };
-        self.session(id).map(|i| Selection { model: i.model.clone(), agent: i.agent.clone(), effort: Effort::Chosen })
+        self.session(id).map(|i| Selection {
+            model: i.model.as_deref().cloned().unwrap_or_default(),
+            agent: i.agent.as_str().to_owned(),
+            effort: Effort::Chosen,
+        })
     }
     fn picker_reverted(&self) -> bool {
         let Route::Session { id, .. } = &*self.route else { return false };
-        self.session(id).and_then(|i| i.revert.as_ref()).is_some()
+        self.session(id).is_some_and(opencode_kit::model::SessionInfo::has_revert)
     }
     /// Desktop's order, not another session's model: a server with no sessions still names one.
     fn picker_fallback_model(&self) -> Option<ModelRef> {
         self.composer_ext.pickers.fallback_model()
     }
     fn picker_subagent(&self) -> Option<(String, Selection)> {
-        self.subagent_page().map(|i| (i.id.clone(), Selection { model: i.model.clone(), agent: i.agent.clone(), effort: Effort::Chosen }))
+        self.subagent_page().map(|i| (
+            i.id.to_string(),
+            Selection {
+                model: i.model.as_deref().cloned().unwrap_or_default(),
+                agent: i.agent.as_str().to_owned(),
+                effort: Effort::Chosen,
+            },
+        ))
     }
     fn picker_changed(&mut self, scope: &str) {
         saved::save(self, scope);
     }
-    fn picker_show_agent(&self) -> bool {
+    fn picker_agent_enabled(&self) -> bool {
         self.settings.show_agent || self.subagent_page().is_some()
     }
     fn picker_search_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
@@ -72,8 +83,8 @@ impl PickerHost for App {
         // A valid list can still be incomplete while a provider starts. Opening the picker is
         // a chance to ask again, without polling a genuinely empty server at rest.
         let selected = self.selection().model;
-        if self.live() && (self.composer_ext.pickers.models.is_empty() || (!selected.id.is_empty()
-            && !self.composer_ext.pickers.models.iter().any(|m| m.id == selected.id && m.provider == selected.provider))) {
+        if self.live() && (self.composer_ext.pickers.catalog.models.is_empty() || (!selected.id.is_empty()
+            && !self.composer_ext.pickers.catalog.models.iter().any(|m| m.id == selected.id && m.provider == selected.provider))) {
             crate::connect::picker_reads::refresh(self);
         } else {
             crate::connect::picker_reads::ensure_active(
@@ -104,24 +115,20 @@ impl PickerHost for App {
             Route::Session { id, .. } => self.session(id).map(|s| s.directory.as_str()).filter(|d| !d.is_empty()),
             _ => Some(self.draft_dir()).filter(|d| !d.is_empty()),
         };
-        let accounts = self
-            .integrations(dir)
-            .and_then(|list| list.iter().find(|i| i.id == CONSOLE_INTEGRATION))
-            .map(|i| {
-                let creds = i.accounts();
-                if creds.first().is_some_and(|c| c.method == "oauth") {
-                    creds
-                        .into_iter()
-                        .filter(|c| c.method == "oauth")
-                        .map(|c| WorkspaceAccount { id: c.id.clone(), label: c.label.clone() })
-                        .collect()
-                } else {
-                    Vec::new()
-                }
-            })
-            .unwrap_or_default();
+        let creds = self.integrations(dir)?.iter().find(|i| i.id == CONSOLE_INTEGRATION)?.accounts();
+        let active = creds.first()?;
+        let workspace = active.label.clone();
+        let accounts = if active.method == "oauth" {
+            creds
+                .iter()
+                .filter(|c| c.method == "oauth")
+                .map(|c| WorkspaceAccount { id: c.id.clone(), label: c.label.clone() })
+                .collect()
+        } else {
+            Vec::new()
+        };
         Some(WorkspaceHeaderInfo {
-            workspace: group.workspace.clone(),
+            workspace,
             accounts,
             has_go: group.has_go(),
             go_usage: self.plugins.go_usage(),
@@ -143,7 +150,7 @@ impl PickerHost for App {
         crate::plugin_host::run_command(self, "usage.view", tx);
     }
     fn picker_now_ms(&self) -> i64 {
-        *self.now_ms
+        self.now_minute_ms()
     }
 
     fn picker_model_actions(&self) -> Vec<ModelAction> {
@@ -217,13 +224,17 @@ impl App {
         if !matches!(ty, "session.agent.selected" | "session.model.selected") { return None; }
         let info = self.sessions.iter_mut().find(|s| s.id == sid)?;
         if ty == "session.agent.selected" {
-            info.agent = data["agent"].as_str().unwrap_or("").to_owned();
+            info.agent = opencode_kit::model::intern_agent_opt(data["agent"].as_str().unwrap_or(""));
         } else {
             let m = &data["model"];
             let s = |v: &Value| v.as_str().unwrap_or("").to_owned();
-            info.model = ModelRef { id: s(&m["id"]), provider: s(&m["providerID"]), variant: s(&m["variant"]) };
+            info.model = opencode_kit::model::intern_model_opt(ModelRef { id: s(&m["id"]), provider: s(&m["providerID"]), variant: s(&m["variant"]) });
         }
-        Some(Box::new(Selection { model: info.model.clone(), agent: info.agent.clone(), effort: Effort::Chosen }))
+        Some(Box::new(Selection {
+            model: info.model.as_deref().cloned().unwrap_or_default(),
+            agent: info.agent.as_str().to_owned(),
+            effort: Effort::Chosen,
+        }))
     }
 
     /// After `apply_selected`, in each window: a pick it now runs with is forgotten, so the
@@ -233,10 +244,11 @@ impl App {
         if !confirmed.model.id.is_empty() {
             self.composer_ext.pickers.confirm_switched(sid, &confirmed.model);
         }
+        let agent_enabled = self.settings.show_agent || self.session(sid).is_some_and(|s| s.parent.is_some());
         let pickers = &self.composer_ext.pickers;
-        let agent = pickers.effective_agent(&confirmed.agent);
+        let agent = pickers.effective_agent(&confirmed.agent, agent_enabled);
         let landed = pickers.selections.get(sid).is_some_and(|held| {
-            let resolved = pickers.resolve_selection(held.clone(), false);
+            let resolved = pickers.resolve_selection(held.clone());
             resolved.agent == agent && same_model(&resolved.model, &confirmed.model)
         });
         if landed {

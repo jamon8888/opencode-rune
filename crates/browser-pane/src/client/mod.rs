@@ -1,5 +1,6 @@
 //! Sidecar connection and multi-tab state, including the Rune frame handle for each tab.
 
+mod bytes;
 mod poll;
 mod residency;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -151,6 +152,7 @@ pub struct BrowserHost {
     pub(crate) focused_tab: Option<u64>,
     pub(crate) visible_tabs: Vec<u64>,
     pub(crate) unthrottled_tabs: HashSet<u64>,
+    pub(crate) retained_hidden: VecDeque<u64>,
     pub(crate) surfaces: Arc<Mutex<HashMap<u64, TabSurface>>>,
     #[cfg(all(feature = "engine", target_os = "linux"))]
     pub(crate) dmabuf_pools: Arc<Mutex<Option<Arc<Mutex<crate::dmabuf::Pools>>>>>,
@@ -184,10 +186,11 @@ pub struct BrowserHost {
     /// Expected `TabClosed` acks from `reopen_tab_as_{web,preview}` so reopening a tab in a
     /// different isolation context does not delete its `BrowserTab` entry or `TabSurface`.
     pub(crate) reopening_tabs: HashMap<u64, u32>,
-    pub(crate) cdp_responses: HashMap<u64, Result<Value, Value>>,
+    pub(crate) cdp_responses: HashMap<u64, (u64, Result<Value, Value>)>,
     pub(crate) cdp_response_order: VecDeque<u64>,
     pub(crate) cancelled_cdp: VecDeque<u64>,
     pub(crate) cdp_events: VecDeque<CdpEvent>,
+    pub(crate) cdp_barrier: poll::CdpEventBarrier,
     picked: VecDeque<PickedElement>,
     pub(crate) popup_opens: VecDeque<crate::prompts::PopupRequest>,
     /// The person's Copy image results (`Ok(png_b64)` or `Err(reason)`), drained by the app.
@@ -253,6 +256,7 @@ impl BrowserHost {
             focused_tab: None,
             visible_tabs: Vec::new(),
             unthrottled_tabs: HashSet::new(),
+            retained_hidden: VecDeque::new(),
             surfaces: Arc::new(Mutex::new(HashMap::new())),
             #[cfg(all(feature = "engine", target_os = "linux"))]
             dmabuf_pools: Arc::new(Mutex::new(None)),
@@ -278,6 +282,7 @@ impl BrowserHost {
             cdp_response_order: VecDeque::new(),
             cancelled_cdp: VecDeque::new(),
             cdp_events: VecDeque::new(),
+            cdp_barrier: Default::default(),
             picked: VecDeque::new(),
             popup_opens: VecDeque::new(),
             copied_images: VecDeque::new(),
@@ -535,15 +540,16 @@ impl BrowserHost {
         }
     }
 
-    pub fn focus_tab(&mut self, id: u64) {
-        if self.tabs.iter().any(|t| t.id == id) {
-            if self.focused_tab != Some(id) {
-                self.close_extension_popup();
-                self.rearm_tab_prompts(id);
-            }
+    pub fn focus_tab(&mut self, id: u64) -> bool {
+        if !self.tabs.iter().any(|t| t.id == id) { return false; }
+        let changed = self.focused_tab != Some(id);
+        if changed {
+            self.close_extension_popup_inner(true, false);
+            self.rearm_tab_prompts(id);
             self.focused_tab = Some(id);
-            self.send(HostMsg::FocusTab { tab_id: id });
         }
+        self.send(HostMsg::FocusTab { tab_id: id });
+        changed
     }
 
     pub fn close_tab(&mut self, id: u64) {
@@ -551,6 +557,7 @@ impl BrowserHost {
         self.tab_favicons.remove(&id);
         self.visible_tabs.retain(|&x| x != id);
         self.unthrottled_tabs.remove(&id);
+        self.retained_hidden.retain(|&x| x != id);
         self.close_dmabuf_pool(id);
         if let Some(pos) = self.tabs.iter().position(|t| t.id == id) {
             let removed = self.tabs.remove(pos);
@@ -858,7 +865,7 @@ impl BrowserHost {
         let request_id = self.next_req_id;
         self.next_req_id += 1;
         if !self.engine_policy() || crate::policy::destination_origin(&url).is_none() {
-            self.cdp_responses.insert(request_id, Ok(serde_json::json!({ "cookies": 0 })));
+            self.cdp_responses.insert(request_id, (self.cdp_barrier.popped, Ok(serde_json::json!({ "cookies": 0 }))));
             return Ok(request_id);
         }
         self.send(HostMsg::SiteCookies { tab_id, request_id });
@@ -877,16 +884,6 @@ impl BrowserHost {
         self.next_req_id += 1;
         self.send(HostMsg::ClearSite { tab_id, request_id });
         Ok(request_id)
-    }
-
-    pub fn take_cdp_response(&mut self, request_id: u64) -> Option<Result<Value, Value>> {
-        let out = self.cdp_responses.remove(&request_id);
-        if out.is_some()
-            && let Some(pos) = self.cdp_response_order.iter().position(|&id| id == request_id)
-        {
-            self.cdp_response_order.remove(pos);
-        }
-        out
     }
 
     /// Whether the page picked an element since the last drain.
@@ -1128,7 +1125,7 @@ impl BrowserHost {
     /// Builds a focusable Rune `El` displaying `tab_id`'s zero-copy `NativeSurface` and forwarding
     /// layout resizes, pointer clicks/drags/wheel, cursor shapes, and non-shell keys.
     pub fn shutdown_sidecar(&mut self) {
-        self.close_extension_popup();
+        self.close_extension_popup_inner(false, false);
         let effect = self.shared.lock().unwrap_or_else(PoisonError::into_inner).step(EngineEvent::Shutdown);
         #[cfg(feature = "engine")]
         {

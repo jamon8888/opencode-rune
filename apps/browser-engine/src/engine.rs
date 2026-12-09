@@ -37,7 +37,7 @@ pub(crate) struct ManagedTab {
     pub(crate) preview: Option<Arc<PreviewGrant>>,
     #[cfg(target_os = "linux")]
     preview_spec: Option<PreviewSpec>,
-    view_state: Arc<Mutex<ViewRectState>>,
+    pub(super) view_state: Arc<Mutex<ViewRectState>>,
     pub(crate) snap: Arc<Mutex<TabSnapshot>>,
     pub(crate) cdp_id_map: Arc<Mutex<HashMap<i32, CdpPending>>>,
     pub(crate) cdp_ledger: Arc<Mutex<crate::cdp_ledger::EngineCdpLedger>>,
@@ -67,8 +67,15 @@ pub(crate) struct ManagedTab {
     /// Linux: whether it's currently visible in a desktop pane, to reopen it so on transport reset.
     #[cfg(target_os = "linux")]
     shown: bool,
-    #[cfg(any(windows, target_os = "linux"))]
     frames: FrameRing,
+    pub(crate) screen_info_sync: crate::frame_crop::ScreenInfoSync,
+}
+
+impl ManagedTab {
+    pub(super) fn set_focus(&self, focused: bool) {
+        self.clipboard_gate.set_focused(focused);
+        self.host.set_focus(i32::from(focused));
+    }
 }
 
 pub struct EngineManager {
@@ -246,6 +253,7 @@ impl EngineManager {
                     menu_extras: true,
                     tab_lifecycle: true,
                     tab_hibernation: true,
+                    retain_hidden_frame: true,
                     host_clipboard: true,
                     #[cfg(target_os = "linux")]
                     x11_clipboard: crate::linux_gpu::is_x11(),
@@ -275,7 +283,8 @@ impl EngineManager {
                         .map(|t| t.snap.lock().unwrap().clone())
                         .collect();
                     let _ = self.out_tx.send(EngineMsg::TabList { tabs: list });
-                    for t in self.tabs.values() {
+                    for t in self.tabs.values_mut() {
+                        t.screen_info_sync.step(crate::frame_crop::ScreenInfoEvent::Cleared);
                         #[cfg(windows)]
                         if let Some(ring) = &t.frames {
                             ring.lock().unwrap().forget_reads();
@@ -284,6 +293,11 @@ impl EngineManager {
                         if let Some(ring) = &t.frames {
                             let _ = ring.lock().unwrap().step(crate::dmabuf_frames::Event::Released);
                         }
+                        #[cfg(target_os = "macos")]
+                        crate::frame_crop::step_repaint(
+                            &mut t.frames.lock().unwrap(),
+                            crate::frame_crop::RepaintEvent::Cleared,
+                        );
                         if !tab_lifecycle && t.render_mode.is_awake() {
                             t.host.invalidate(PaintElementType::default());
                         }
@@ -342,6 +356,7 @@ impl EngineManager {
             HostMsg::SetTabUnthrottled { tab_id, active } => self.handle_set_tab_unthrottled(tab_id, active),
             HostMsg::FreezeTab { tab_id, frozen } => self.handle_freeze_tab(tab_id, frozen),
             HostMsg::HibernateTab { tab_id } => self.handle_hibernate_tab(tab_id),
+            HostMsg::DropHiddenFrame { tab_id } => self.handle_drop_hidden_frame(tab_id),
             HostMsg::Navigate { tab_id, url } => {
                 if let Some((is_preview, is_popup, snap_url, is_agent, isolated, ext_allowed, roots)) =
                     self.tabs.get(&tab_id).map(|t| {
@@ -498,26 +513,7 @@ impl EngineManager {
                 }
             }
             HostMsg::Resize { tab_id, width_pt, height_pt, scale } => {
-                if let Some(t) = self.tabs.get(&tab_id) {
-                    let changed = {
-                        let mut v = t.view_state.lock().unwrap();
-                        let d = (v.width_pt - width_pt).abs() > 0.5
-                            || (v.height_pt - height_pt).abs() > 0.5
-                            || (v.scale - scale).abs() > 0.01;
-                        if d {
-                            v.width_pt = width_pt.max(1.0);
-                            v.height_pt = height_pt.max(1.0);
-                            v.scale = scale.max(1.0);
-                        }
-                        d
-                    };
-                    if changed {
-                        t.host.notify_move_or_resize_started();
-                        t.host.notify_screen_info_changed();
-                        t.host.was_resized();
-                        self.on_tab_resize_extensions(tab_id, width_pt, height_pt);
-                    }
-                }
+                self.handle_resize_tab(tab_id, width_pt, height_pt, scale);
             }
             HostMsg::MouseMove { tab_id, x, y, mods, leave } => {
                 if let Some(t) = self.tabs.get(&tab_id) {
@@ -533,7 +529,12 @@ impl EngineManager {
                 // The person's press takes the tab back before the click reaches the page, so a
                 // file picker this click opens is theirs (official `policy.ts:121-125`).
                 if !up {
-                    self.focused_tab = Some(tab_id);
+                    if let Some(prev) = self.focused_tab.replace(tab_id)
+                        && prev != tab_id
+                        && let Some(old) = self.tabs.get(&prev)
+                    {
+                        old.clipboard_gate.set_focused(false);
+                    }
                     self.set_user_reclaimed(tab_id, true);
                 }
                 if let Some(t) = self.tabs.get_mut(&tab_id) {
@@ -555,7 +556,7 @@ impl EngineManager {
                         t.held_buttons &= !flag;
                     } else {
                         t.held_buttons |= flag;
-                        t.host.set_focus(1);
+                        t.set_focus(true);
                         t.prompts.popup_credit.store(true, Ordering::Release);
                         t.prompts.menu_suppressed.store(false, Ordering::Release);
                     }
@@ -1137,7 +1138,7 @@ impl EngineManager {
         #[cfg(target_os = "linux")]
         let frames: FrameRing = self.transport.frames().map(|f| Arc::new(Mutex::new(f)));
         #[cfg(target_os = "macos")]
-        let frames: FrameRing = ();
+        let frames: FrameRing = Arc::new(Mutex::new(crate::frame_crop::RepaintNeed::Idle));
         #[cfg(any(windows, target_os = "linux"))]
         let shared_texture = frames.is_some();
         #[cfg(target_os = "macos")]
@@ -1151,6 +1152,7 @@ impl EngineManager {
             Arc::new(AtomicU64::new(0)),
             awake.clone(),
             frames.clone(),
+            Arc::new(Mutex::new(crate::popup_paint::CpuPopupState::default())),
             #[cfg(target_os = "linux")]
             self.events.clone(),
             #[cfg(not(target_os = "linux"))]
@@ -1354,7 +1356,11 @@ impl EngineManager {
         let passkeys = Arc::new(crate::passkeys::TabPasskeyGate::new(tab_id, agent_driven));
         let notification_gate = Arc::new(crate::notification_gate::TabNotificationGate::new());
         let ext_cw = is_allowed_ext_url.as_deref().is_some_and(|id| self.ext_clipboard_write_ids.lock().unwrap().contains(id));
-        let clipboard_gate = Arc::new(crate::clipboard_gate::TabClipboardGate::new(is_popup, is_preview, agent_driven, ext_cw, self.ext_clipboard_write_ids.clone(), first_load_url));
+        #[cfg(target_os = "linux")]
+        let host_clipboard = crate::linux_gpu::uses_host_clipboard();
+        #[cfg(not(target_os = "linux"))]
+        let host_clipboard = false;
+        let clipboard_gate = Arc::new(crate::clipboard_gate::TabClipboardGate::new(is_popup, is_preview, agent_driven, ext_cw, host_clipboard, self.ext_clipboard_write_ids.clone(), first_load_url));
         let internal_picked = Arc::new(Mutex::new(Vec::new()));
         let pending_clears = Arc::new(Mutex::new(Vec::new()));
         let mut observer = TabCdpObserver::new(
@@ -1425,8 +1431,8 @@ impl EngineManager {
                 awake,
                 #[cfg(target_os = "linux")]
                 shown: focused,
-                #[cfg(any(windows, target_os = "linux"))]
                 frames,
+                screen_info_sync: crate::frame_crop::ScreenInfoSync::Idle,
             },
         );
         self.on_tab_opened(tab_id, focused, is_popup);

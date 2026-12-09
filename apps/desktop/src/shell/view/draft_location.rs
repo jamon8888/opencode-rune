@@ -20,6 +20,11 @@ thread_local! {
     static USED: Cell<Option<bool>> = const { Cell::new(None) };
 }
 
+/// Cached worktree-onboarding flag (`None` until first read), for `draft_region` inputs.
+pub(in crate::shell::view) fn used_state() -> Option<bool> {
+    USED.get()
+}
+
 /// The row (`view.tsx:321`): at least 36 tall, 8 in and 6 from the end, 12 between the
 /// pickers and the folder. `width` is the panel's: at 560 or less the folder goes
 /// (`@max-[560px]:hidden`).
@@ -35,7 +40,7 @@ pub(in crate::shell::view) fn location(s: &App, p: &Pal, width: f32) -> El {
         .help_keys(crate::keymap::Bind::SelectProject.keycaps())
         .hover(p.hover)
         .press(p.pressed)
-        .on_press_tx(|s: &mut App, tx: &mut Tx| {
+        .on_press(|s: &mut App, tx: &mut Tx| {
             tx.instant();
             s.open_project_switcher();
         })
@@ -65,7 +70,7 @@ pub(in crate::shell::view) fn location(s: &App, p: &Pal, width: f32) -> El {
         trigger(p, "location-branch", a11y).busy(skeleton).max_w(220.0).help(help).help_keys(crate::keymap::Bind::LocationSelect.keycaps())
             .hover(p.hover)
             .press(p.pressed)
-            .on_press_tx(move |s: &mut App, tx: &mut Tx| {
+            .on_press(move |s: &mut App, tx: &mut Tx| {
                 s.open_project_worktrees(&id, tx);
             })
             .child(icon(&ic::BRANCH, 16.0).color(p.icon_muted))

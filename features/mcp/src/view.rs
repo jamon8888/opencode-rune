@@ -88,13 +88,13 @@ pub fn dialog<H: McpHost + 'static>(s: &H, p: &Pal, win: [f32; 2], hover_none: b
         _ => list(s, p, open, win[0] < 640.0 || hover_none),
     };
     let (card, top) = build_dialog_card(p, win, body);
-    let card = card.modal(true, |s: &mut H| crate::close_dialog(s, &mut Tx::default()));
+    let card = card.modal_tx(true, |s: &mut H, tx| { crate::close_dialog(s, tx); tx.animated(); });
     ui::modal("mcp", p, card, Some(top))
 }
 
 fn list<H: McpHost + 'static>(s: &H, p: &Pal, open: &Dialog, tall: bool) -> El {
     let search_input = search_input_shell(&open.search, p)
-        .on_edit(|s: &mut H| s.mcp_mut().search_mut())
+        .on_edit_opt(|s: &mut H| s.mcp_mut().search_mut())
         .on_input_change(|s: &mut H, tx: &mut Tx| crate::clear_active(s, tx))
         .on_input_key(|s: &mut H, ev, tx| crate::key(s, ev, tx));
     let servers = rows(s);
@@ -114,7 +114,7 @@ fn server_row<H: McpHost + 'static>(s: &H, p: &Pal, dir: &str, m: &McpServer, ac
     let (name, hover) = (m.name.clone(), m.name.clone());
     server_row_shell(p, m, active, tall, trailing(s, p, dir, m))
         .on_hover_change(move |s: &mut H, inside, tx: &mut Tx| crate::set_active_on_hover(s, &hover, inside, tx))
-        .on_press_tx(move |s: &mut H, tx: &mut Tx| select(s, &name, tx))
+        .on_press(move |s: &mut H, tx: &mut Tx| select(s, &name, tx))
 }
 
 /// The switch or Sign in a server row ends with, and View error before it when it failed; the
@@ -124,14 +124,14 @@ pub fn trailing<H: McpHost + 'static>(s: &H, p: &Pal, dir: &str, m: &McpServer) 
     let view_error = matches!(m.status, McpStatus::Failed(_)).then(|| {
         let (name, dir2) = (m.name.clone(), dir.to_owned());
         action_shell(p, "mcp-view-error", opencode_i18n::t!("dialog.mcp.error.view"), &opencode_i18n::t!("dialog.mcp.error.viewLabel", name = m.name), false)
-            .on_press_tx(move |s: &mut H, tx: &mut Tx| crate::open_error_from_row(s, &dir2, &name, tx))
+            .on_press(move |s: &mut H, tx: &mut Tx| crate::open_error_from_row(s, &dir2, &name, tx))
     });
     let (dir, name) = (dir.to_owned(), m.name.clone());
     if matches!(m.status, McpStatus::NeedsAuth(_)) && m.integration.is_some() {
         let label = if busy { opencode_i18n::t!("dialog.mcp.signingIn") } else { opencode_i18n::t!("dialog.mcp.signIn") };
         let mut sign_in_btn = action_shell(p, "mcp-sign-in", label, &opencode_i18n::t!("dialog.mcp.signIn.open", name = m.name), busy);
         if !busy {
-            sign_in_btn = sign_in_btn.on_press_tx(move |s: &mut H, tx: &mut Tx| crate::toggle_from_ui(s, &dir, &name, true, tx));
+            sign_in_btn = sign_in_btn.on_press(move |s: &mut H, tx: &mut Tx| crate::toggle_from_ui(s, &dir, &name, true, tx));
         }
         // `.mcp-status-action:last-child`: the label lines up with the switches above and below it.
         return build_trailing(view_error, sign_in_btn.mr(-5.0));
@@ -147,15 +147,15 @@ pub fn trailing<H: McpHost + 'static>(s: &H, p: &Pal, dir: &str, m: &McpServer) 
         .hide_label()
         .disabled(pending)
         .on_toggle_tx(move |s: &mut H, tx: &mut Tx| crate::toggle_from_ui(s, &dir, &name, !on, tx))
-        .build(kit(p))
+        .build(&kit(p))
         .key("mcp-switch");
     build_trailing(view_error, row().key("mcp-switch-root").pl(8.0).center_y().child(switch))
 }
 
 fn detail<H: McpHost + 'static>(s: &H, p: &Pal, dir: &str, name: &str, error: &str, copied: bool) -> El {
     let busy = crate::detail_busy(s, dir, name);
-    let back = back_button_shell(p).on_press_tx(|s: &mut H, tx: &mut Tx| crate::close_detail_from_ui(s, tx));
-    let close = close_button_shell(p).on_press_tx(|s: &mut H, tx: &mut Tx| crate::close_dialog(s, tx));
+    let back = back_button_shell(p).on_press(|s: &mut H, tx: &mut Tx| crate::close_detail_from_ui(s, tx));
+    let close = close_button_shell(p).on_press(|s: &mut H, tx: &mut Tx| { crate::close_dialog(s, tx); tx.animated(); });
     let details = opencode_i18n::t!("dialog.mcp.error.details", name = name, error = error);
     let (d1, n1, d2, n2) = (dir.to_owned(), name.to_owned(), dir.to_owned(), name.to_owned());
     let error_text = error.to_owned();
@@ -164,17 +164,17 @@ fn detail<H: McpHost + 'static>(s: &H, p: &Pal, dir: &str, name: &str, error: &s
         ButtonVariant::GhostMuted,
     )
     .icon(if copied { &ic::CHECK } else { &ic::COPY })
-    .on_press_tx(move |s: &mut H, tx: &mut Tx| crate::copy_error(s, &details, error_text.clone(), tx))
-    .build(kit(p));
+    .on_press(move |s: &mut H, tx: &mut Tx| crate::copy_error(s, &details, error_text.clone(), tx))
+    .build(&kit(p));
     let disable_btn = button(opencode_i18n::t!("dialog.mcp.error.disable"), ButtonVariant::Ghost)
         .disabled(busy)
-        .on_press_tx(move |s: &mut H, tx: &mut Tx| crate::toggle_from_ui(s, &d1, &n1, false, tx))
-        .build(kit(p));
+        .on_press(move |s: &mut H, tx: &mut Tx| crate::toggle_from_ui(s, &d1, &n1, false, tx))
+        .build(&kit(p));
     let retry_btn = button(opencode_i18n::t!("common.retry"), ButtonVariant::Neutral)
         .disabled(busy)
-        .on_press_tx(move |s: &mut H, tx: &mut Tx| crate::toggle_from_ui(s, &d2, &n2, true, tx))
-        .build(kit(p));
-    build_detail_layout(p, name, error, DetailButtons { back, close, copy_btn, disable_btn, retry_btn })
+        .on_press(move |s: &mut H, tx: &mut Tx| crate::toggle_from_ui(s, &d2, &n2, true, tx))
+        .build(&kit(p));
+    build_detail_layout::<H>(p, name, error, DetailButtons { back, close, copy_btn, disable_btn, retry_btn })
 }
 
 struct DetailButtons {
@@ -188,16 +188,13 @@ struct DetailButtons {
 /// `<Dialog size="large" fit>` (`providers/connect/mcp-dialog.tsx`).
 fn build_dialog_card(p: &Pal, win: [f32; 2], body: El) -> (El, f32) {
     let size = DialogSize::Large;
-    let card = ui::overlay(p, col())
+    let card = opencode_ui::widgets::dialog_card(p, opencode_ui::widgets::DialogKind::List)
         .key("mcp-dialog")
         .role("dialog")
         .label_static(opencode_i18n::t!("dialog.mcp.title"))
         .w(size.width(win[0]))
         .max_h(size.height(win[1]))
-        .radius(12.0)
-        .fill(p.bg_base)
         .clip_soft(0.0)
-        .transition(Transition::none())
         .motion(Spring::NONE)
         .child(body);
     (card, size.top(win[1]))
@@ -211,7 +208,7 @@ fn search_input_shell(edit: &rune::TextEdit, p: &Pal) -> El {
         .shrink()
         .min_w(0.0)
         .color(p.text)
-        .placeholder(opencode_i18n::t!("dialog.mcp.search.placeholder"), p.text.alpha(p.text.a * 0.5))
+        .placeholder(opencode_i18n::t!("dialog.mcp.search.placeholder"), p.faint)
         .caret(p.text, p.selection)
         .selection_style(p.field_selection)
         .label_static(opencode_i18n::t!("dialog.mcp.search.placeholder"))
@@ -319,7 +316,7 @@ fn close_button_shell(p: &Pal) -> El {
         .child(icon(&DIALOG_CLOSE, 16.0).color(p.icon_muted))
 }
 
-fn build_detail_layout(p: &Pal, name: &str, error: &str, buttons: DetailButtons) -> El {
+fn build_detail_layout<H: 'static>(p: &Pal, name: &str, error: &str, buttons: DetailButtons) -> El {
     let header = row()
         .key("mcp-error-header")
         .w_full()
@@ -346,23 +343,35 @@ fn build_detail_layout(p: &Pal, name: &str, error: &str, buttons: DetailButtons)
     col()
         .key("mcp-error")
         .w_full()
+        .shrink()
+        .min_h(0.0)
         .child(header)
         .child(
             col()
                 .key("mcp-error-details")
                 .w_full()
+                .shrink()
+                .min_h(0.0)
                 .px(16.0)
                 .pb(16.0)
                 .gap(12.0)
-                .child(
+                .child(scroller("mcp-error-scroll").build::<H>(
+                    p,
+                    // A long server stack stays in its block, so Copy / Disable / Retry never leave the card.
+                    col()
+                        .w_full()
+                        .max_h(240.0)
+                        .shrink()
+                        .min_h(0.0)
+                        .radius(6.0)
+                        .fill(p.layer3)
+                        .clip_rounded(6.0),
                     col()
                         .w_full()
                         .py(8.0)
                         .px(12.0)
-                        .radius(6.0)
-                        .fill(p.layer3)
                         .child(text(error.to_owned()).font(ERROR).color(p.text).wrap_anywhere().selectable(true).selection_style(p.field_selection)),
-                )
+                ))
                 .child(actions),
         )
 }

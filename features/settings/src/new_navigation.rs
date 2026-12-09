@@ -91,6 +91,21 @@ impl GroupBy {
         }
     }
 
+    /// Group by choices to offer: Server only once there are two servers (`groupBysFor`, `opencode#69103`).
+    pub fn for_servers(servers: usize) -> Vec<Self> {
+        if servers > 1 {
+            Self::ALL.to_vec()
+        } else {
+            vec![Self::None, Self::Status, Self::Project]
+        }
+    }
+
+    /// Grouping the list uses: Server with one server reads as None, while the saved choice returns
+    /// once a second server appears (`effectiveGroupBy`, `opencode#69103`).
+    pub fn effective(self, servers: usize) -> Self {
+        if self == Self::Server && servers < 2 { Self::None } else { self }
+    }
+
     /// Parses persisted `groupBy`; legacy `"manual"` maps to `None` (`settings/model.tsx:416`).
     pub fn parse(v: Option<&str>) -> Self {
         match v {
@@ -130,46 +145,76 @@ impl RowDetails {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ShowCount {
-    N5,
-    #[default]
-    N10,
-    N30,
-    Week,
-    All,
+/// The days a Custom window can reach back, and its default (`SHOW_DAYS`, `opencode#69404`).
+pub const SHOW_DAYS_MIN: u16 = 1;
+pub const SHOW_DAYS_MAX: u16 = 365;
+pub const SHOW_DAYS_DEFAULT: u16 = 14;
+
+pub fn clamp_show_days(days: i64) -> u16 {
+    days.clamp(i64::from(SHOW_DAYS_MIN), i64::from(SHOW_DAYS_MAX)) as u16
 }
 
-impl ShowCount {
-    pub const ALL: [Self; 5] = [Self::N5, Self::N10, Self::N30, Self::Week, Self::All];
+fn parse_show_days(v: &Value) -> u16 {
+    if let Some(n) = v.as_i64() {
+        return clamp_show_days(n);
+    }
+    if let Some(f) = v.as_f64().filter(|x| x.is_finite()) {
+        return clamp_show_days(f.round() as i64);
+    }
+    SHOW_DAYS_DEFAULT
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ShowWindow {
+    Day,
+    #[default]
+    Week,
+    Month,
+    All,
+    Custom,
+}
+
+impl ShowWindow {
+    pub const ALL: [Self; 5] = [Self::Day, Self::Week, Self::Month, Self::All, Self::Custom];
 
     pub fn name(self) -> &'static str {
         match self {
-            Self::N5 => "5",
-            Self::N10 => "10",
-            Self::N30 => "30",
+            Self::Day => "day",
             Self::Week => "week",
+            Self::Month => "month",
             Self::All => "all",
+            Self::Custom => "custom",
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::N5 => t!("navigation.setting.show.5"),
-            Self::N10 => t!("navigation.setting.show.10"),
-            Self::N30 => t!("navigation.setting.show.30"),
+            Self::Day => t!("navigation.setting.show.day"),
             Self::Week => t!("navigation.setting.show.week"),
+            Self::Month => t!("navigation.setting.show.month"),
             Self::All => t!("navigation.setting.show.all"),
+            Self::Custom => t!("navigation.setting.show.custom"),
         }
     }
 
+    /// Label shown in the List options menu: names Custom as `Last N days` (`view-menu.tsx`).
+    pub fn menu_label(self, show_days: u16) -> String {
+        if self == Self::Custom {
+            t!("navigation.setting.show.days", count = show_days)
+        } else {
+            self.label().to_owned()
+        }
+    }
+
+    /// Parses persisted `show`; legacy count values (`"5"`, `"10"`, `"30"`) read as `Week`.
     pub fn parse(v: Option<&str>) -> Self {
         match v {
-            Some("5") => Self::N5,
-            Some("30") => Self::N30,
+            Some("day") => Self::Day,
             Some("week") => Self::Week,
+            Some("month") => Self::Month,
             Some("all") => Self::All,
-            _ => Self::N10,
+            Some("custom") => Self::Custom,
+            _ => Self::Week,
         }
     }
 }
@@ -268,7 +313,8 @@ pub struct NavigationSettings {
     pub group_by: GroupBy,
     pub row_details: RowDetails,
     pub row_layout: Option<RowLayout>,
-    pub show: ShowCount,
+    pub show: ShowWindow,
+    pub show_days: u16,
     pub row_actions: Vec<RowAction>,
     pub subagents: bool,
     pub archived: bool,
@@ -286,7 +332,8 @@ impl Default for NavigationSettings {
             group_by: GroupBy::None,
             row_details: RowDetails::Compact,
             row_layout: None,
-            show: ShowCount::N10,
+            show: ShowWindow::Week,
+            show_days: SHOW_DAYS_DEFAULT,
             row_actions: vec![RowAction::Archive],
             subagents: false,
             archived: false,
@@ -301,7 +348,7 @@ impl NavigationSettings {
         match self.row_details {
             RowDetails::Compact => None,
             RowDetails::Detailed => Some(RowLayout::default()),
-            RowDetails::Custom => Some(self.row_layout.clone().unwrap_or_default()),
+            RowDetails::Custom => Some(self.row_layout.clone().unwrap_or_else(RowLayout::default_custom)),
         }
     }
 
@@ -315,6 +362,7 @@ impl NavigationSettings {
             "groupBy": self.group_by.name(),
             "rowDetails": self.row_details.name(),
             "show": self.show.name(),
+            "showDays": self.show_days,
             "rowActions": actions,
             "subagents": self.subagents,
             "archived": self.archived,
@@ -344,7 +392,8 @@ impl NavigationSettings {
             group_by: GroupBy::parse(v["groupBy"].as_str()),
             row_details: RowDetails::parse(v["rowDetails"].as_str()),
             row_layout: RowLayout::from_json(&v["rowLayout"]),
-            show: ShowCount::parse(v["show"].as_str()),
+            show: ShowWindow::parse(v["show"].as_str()),
+            show_days: parse_show_days(&v["showDays"]),
             row_actions: actions,
             subagents: v["subagents"].as_bool().unwrap_or(d.subagents),
             archived: v["archived"].as_bool().unwrap_or(d.archived),
@@ -376,7 +425,7 @@ pub fn seed(
                 TabGrouping::Project => GroupBy::Project,
                 TabGrouping::Server => GroupBy::Server,
             };
-            next.show = ShowCount::Week;
+            next.show = ShowWindow::Week;
         }
         return next;
     }
@@ -397,7 +446,7 @@ pub fn seed(
             Organize::Recent => {
                 next.mode = NavMode::Sessions;
                 next.group_by = GroupBy::None;
-                next.show = ShowCount::Week;
+                next.show = ShowWindow::Week;
                 next.row_actions = Vec::new();
             }
             Organize::Customize => {

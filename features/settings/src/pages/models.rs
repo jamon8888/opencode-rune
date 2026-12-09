@@ -34,10 +34,11 @@ pub enum Reveal {
     Scroll { provider: String },
 }
 
-/// Console workspace providers detected from the connected catalog (`providers/catalog/console.ts`).
+/// A signed-in OpenCode connection's providers, found by integration id. Provider names are
+/// Console's display values: shown as sent, never read to decide anything.
 pub(super) struct ConsoleGroup {
+    /// The active Console connection's label.
     pub workspace: String,
-    pub prefix: String,
     pub root_id: String,
     pub ids: HashSet<String>,
     pub providers: Vec<ProviderRow>,
@@ -46,27 +47,11 @@ pub(super) struct ConsoleGroup {
 pub(super) fn console_group(s: &dyn SettingsHost) -> Option<ConsoleGroup> {
     let providers = s.provider_rows(None);
     let root = providers.iter().find(|p| p.id == "opencode" && p.integration.as_deref() == Some("opencode"))?;
-    let workspace = root.name.strip_suffix(" / OpenCode")?.trim();
-    if workspace.is_empty() {
-        return None;
-    }
-    let prefix = format!("{workspace} / ");
-    let grouped: Vec<ProviderRow> = providers
-        .iter()
-        .filter(|p| p.integration.as_deref() == Some("opencode") && p.name.starts_with(&prefix))
-        .cloned()
-        .collect();
-    if grouped.is_empty() {
-        return None;
-    }
+    let integrations = s.integrations(None)?;
+    let workspace = integrations.iter().find(|i| i.id == "opencode")?.accounts().first()?.label.clone();
+    let grouped: Vec<ProviderRow> = providers.iter().filter(|p| p.integration.as_deref() == Some("opencode")).cloned().collect();
     let ids = grouped.iter().map(|p| p.id.clone()).collect();
-    Some(ConsoleGroup {
-        workspace: workspace.to_owned(),
-        prefix,
-        root_id: root.id.clone(),
-        ids,
-        providers: grouped,
-    })
+    Some(ConsoleGroup { workspace, root_id: root.id.clone(), ids, providers: grouped })
 }
 
 /// Switches to Settings › Models, clears its filter, expands the path to `provider`, and scrolls
@@ -103,7 +88,7 @@ pub fn poll(s: &mut dyn SettingsHost, tx: &mut Tx) -> bool {
                 return false;
             }
             if !expanded {
-                let has_paid = s.models().iter().any(|m| m.provider == provider && m.speed.is_none() && !m.free);
+                let has_paid = s.models().iter().any(|m| m.provider == provider && !m.free);
                 let in_console = has_paid && console_group(s).is_some_and(|cg| cg.ids.contains(&provider));
                 if in_console {
                     Folds::expand(s, &[CONSOLE_GROUP_KEY, provider.as_str()]);
@@ -200,9 +185,7 @@ fn groups(s: &dyn SettingsHost) -> Vec<(String, Vec<&Model>)> {
     let mut models: Vec<&Model> = s
         .models()
         .iter()
-        // A model's speeds are not entries of their own (`settings/models/models.tsx` `listed`).
-        .filter(|m| m.speed.is_none())
-        .filter(|m| query.is_empty() || opencode_search::model_search::score(&query, &[m.group.as_str(), m.name.as_str(), m.id.as_str()]).is_some())
+        .filter(|m| query.is_empty() || opencode_search::model_search::score(&query, &[m.group.as_ref(), m.name.as_str(), m.id.as_str()]).is_some())
         .collect();
     let rank = |m: &Model| match POPULAR.iter().position(|p| *p == m.provider) {
         Some(at) => (at, String::new()),
@@ -268,7 +251,7 @@ fn paint_model_drag(s: &mut dyn SettingsHost, key: &str, shown: bool, d: &Drag, 
         }
     };
     if let Some(eff) = effect {
-        let cur = s.models().iter().find(|m| m.key == eff.key).map(|m| s.model_visible(m));
+        let cur = s.models().iter().find(|m| m.key.as_ref() == eff.key).map(|m| s.model_visible(m));
         if cur != Some(eff.visible) {
             tx.instant();
             s.set_model_visibility(&eff.key, eff.visible);
@@ -285,8 +268,8 @@ fn set_provider_visibility(s: &mut dyn SettingsHost, provider: &str, visible: bo
     let keys: Vec<String> = s
         .models()
         .iter()
-        .filter(|m| m.provider == provider && m.speed.is_none() && m.free == free)
-        .map(|m| m.key.clone())
+        .filter(|m| m.provider == provider && m.free == free)
+        .map(|m| m.key.to_string())
         .collect();
     for key in keys {
         s.set_model_visibility(&key, visible);
@@ -384,7 +367,7 @@ fn section_header_trigger<H: SettingsHost + 'static>(
     if searching {
         trigger.disabled(true)
     } else {
-        trigger.hover(p.layer2).on_press_tx(move |s: &mut H, tx: &mut Tx| toggle_provider_fold(s, &fold_key, tx))
+        trigger.hover(p.layer2).on_press(move |s: &mut H, tx: &mut Tx| toggle_provider_fold(s, &fold_key, tx))
     }
 }
 
@@ -419,7 +402,7 @@ fn console_section<H: SettingsHost + PopupHost + 'static>(
         let count = nested.len();
         for (idx, (provider, models)) in nested.iter().enumerate() {
             let expanded = searching || !s.settings_pages().collapsed.get(s).contains(*provider);
-            let card = console_provider_card(s, p, cg, provider, models, expanded, searching);
+            let card = console_provider_card(s, p, provider, models, expanded, searching);
             let card = if expanded && idx + 1 < count { card.mb(4.0) } else { card };
             cards = cards.child(card);
         }
@@ -430,9 +413,9 @@ fn console_section<H: SettingsHost + PopupHost + 'static>(
             .hover_group()
             .child(el().pin(Some(4.0), Some(0.0), None, Some(0.0)).w(1.0).fill(p.border).group_opacity(0.5, 1.0));
         if !searching {
-            rail = rail.on_press_tx(|s: &mut H, tx: &mut Tx| toggle_provider_fold(s, CONSOLE_GROUP_KEY, tx));
+            rail = rail.on_press(|s: &mut H, tx: &mut Tx| toggle_provider_fold(s, CONSOLE_GROUP_KEY, tx));
         }
-        section = section.child(col().key("settings-models-console-groups").w_full().ml(14.0).pl(16.0).child(rail).child(cards));
+        section = section.child(col().key("settings-models-console-groups").ml(14.0).pl(16.0).child(rail).child(cards));
     }
     section
 }
@@ -442,14 +425,12 @@ fn console_section<H: SettingsHost + PopupHost + 'static>(
 fn console_provider_card<H: SettingsHost + PopupHost + 'static>(
     s: &H,
     p: &Pal,
-    cg: &ConsoleGroup,
     provider: &str,
     models: &[&Model],
     open: bool,
     searching: bool,
 ) -> El {
-    let raw_name = models.first().map_or_else(|| provider.to_owned(), |m| m.group.clone());
-    let name = raw_name.strip_prefix(&cg.prefix).unwrap_or(&raw_name).to_owned();
+    let name = models.first().map_or_else(|| provider.to_owned(), |m| m.group.to_string());
     let fold = provider.to_owned();
     let anchor = format!("settings-models-group-menu-{provider}");
     let menu_open = s.popup().open_at(&anchor);
@@ -479,7 +460,7 @@ fn console_provider_card<H: SettingsHost + PopupHost + 'static>(
     let trigger = if searching {
         trigger.disabled(true)
     } else {
-        trigger.on_press_tx(move |s: &mut H, tx: &mut Tx| toggle_provider_fold(s, &fold, tx))
+        trigger.on_press(move |s: &mut H, tx: &mut Tx| toggle_provider_fold(s, &fold, tx))
     };
     let dots = provider_visibility_menu(s, p, anchor, provider, false);
     let header = row()
@@ -560,7 +541,7 @@ fn group<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal, category: &str, 
     let name = if free {
         t!("provider.connect.opencode.freeName").to_owned()
     } else {
-        models.first().map_or_else(|| category.to_owned(), |m| m.group.clone())
+        models.first().map_or_else(|| category.to_owned(), |m| m.group.to_string())
     };
     let trigger = section_header_trigger::<H>(p, &format!("settings-models-trigger-{category}"), category.to_owned(), widgets::provider_mark(provider_id, p.icon), name, None, open, searching);
     let dots = provider_visibility_menu(s, p, format!("settings-models-group-menu-{category}"), provider_id, free);
@@ -589,7 +570,7 @@ fn group<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal, category: &str, 
 
 fn model_row<H: SettingsHost + 'static>(s: &H, p: &Pal, m: &Model) -> El {
     let shown = s.model_visible(m);
-    let key = m.key.clone();
+    let key = m.key.to_string();
     let press_key = key.clone();
     let layout_key = key.clone();
     let drag_key = key.clone();
@@ -605,7 +586,7 @@ fn model_row<H: SettingsHost + 'static>(s: &H, p: &Pal, m: &Model) -> El {
             tx.live_only();
         })
         .on_drag(move |s: &mut H, d: &mut Drag, tx: &mut Tx| paint_model_drag(s, &drag_key, shown, d, tx))
-        .on_press_tx(move |s: &mut H, tx: &mut Tx| toggle_model_visibility(s, &press_key, !shown, tx))
+        .on_press(move |s: &mut H, tx: &mut Tx| toggle_model_visibility(s, &press_key, !shown, tx))
         .child(text(m.name.clone()).font(NAME_REGULAR).color(p.text).grow(1.0).shrink().min_w(0.0).truncate().help_when_truncated(m.name.clone()).help_above())
         .child(
             Switch::new(shown)
@@ -613,6 +594,6 @@ fn model_row<H: SettingsHost + 'static>(s: &H, p: &Pal, m: &Model) -> El {
                 .label(m.name.clone())
                 .hide_label()
                 .on_toggle_tx(move |s: &mut H, tx: &mut Tx| toggle_model_visibility(s, &key, !shown, tx))
-                .build(kit(p)),
+                .build(&kit(p)),
         )
 }

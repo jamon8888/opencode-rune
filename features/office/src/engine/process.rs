@@ -13,7 +13,7 @@ use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use office_protocol::{PROTOCOL_VERSION, Request, Response, read_frame, write_frame};
+use office_protocol::{GpuLaneCapabilities, PROTOCOL_VERSION, Request, Response, read_frame, write_frame};
 
 use super::installer::Fault;
 
@@ -25,8 +25,10 @@ pub(crate) enum SidecarEvent {
 }
 
 pub(crate) struct Sidecar {
-    requests: Sender<(Request, Vec<u8>)>,
+    requests: Sender<(Request, Option<Arc<Vec<u8>>>)>,
     child: Arc<Mutex<Option<Child>>>,
+    child_pid: u32,
+    gpu_lane_caps: Option<GpuLaneCapabilities>,
     #[cfg(windows)]
     _job: Option<WinJob>,
 }
@@ -50,7 +52,7 @@ impl Drop for SpawnGuard {
 }
 
 impl Sidecar {
-    pub(crate) fn spawn(bin: &Path, events: Sender<SidecarEvent>, wake: Arc<dyn Fn() + Send + Sync>) -> Result<Self, Fault> {
+    pub(crate) fn spawn(bin: &Path, events: Sender<SidecarEvent>) -> Result<Self, Fault> {
         let mut cmd = Command::new(bin);
         cmd.arg("--stdio").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
 
@@ -64,6 +66,7 @@ impl Sidecar {
         let spawned = cmd.spawn().map_err(|e| Fault::Launch(e.to_string()))?;
         let mut guard = SpawnGuard(Some(spawned));
         let child_ref = guard.0.as_mut().ok_or_else(|| Fault::Launch("child unavailable".to_owned()))?;
+        let child_pid = child_ref.id();
 
         #[cfg(windows)]
         let job = WinJob::attach(child_ref);
@@ -115,7 +118,6 @@ impl Sidecar {
                     if events.send(SidecarEvent::Message(Box::new(resp), payload)).is_err() {
                         return;
                     }
-                    wake();
                 }
                 // Release mutex BEFORE calling wait() so quit()/shutdown() can never deadlock.
                 let proc = reader_child.lock().ok().and_then(|mut g| g.take());
@@ -124,12 +126,11 @@ impl Sidecar {
                     p.wait().ok();
                 }
                 events.send(SidecarEvent::Exited { stderr: drain_stderr(&reader_tail) }).ok();
-                wake();
             })
             .map_err(|e| Fault::Launch(e.to_string()))?;
 
-        match hello_rx.recv_timeout(HANDSHAKE_TIMEOUT) {
-            Ok(Ok(Some(Response::Hello { protocol, .. }))) if protocol == PROTOCOL_VERSION => {}
+        let gpu_lane_caps = match hello_rx.recv_timeout(HANDSHAKE_TIMEOUT) {
+            Ok(Ok(Some(Response::Hello { protocol, gpu_lane, .. }))) if protocol == PROTOCOL_VERSION => gpu_lane,
             Ok(Ok(Some(Response::Hello { protocol, .. }))) => {
                 return Err(Fault::ProtocolMismatch { expected: PROTOCOL_VERSION, got: protocol });
             }
@@ -145,15 +146,16 @@ impl Sidecar {
             Err(RecvTimeoutError::Disconnected) => {
                 return Err(Fault::Stopped { stderr: drain_stderr(&stderr_tail) });
             }
-        }
+        };
 
-        let (req_tx, req_rx) = mpsc::channel::<(Request, Vec<u8>)>();
+        let (req_tx, req_rx) = mpsc::channel::<(Request, Option<Arc<Vec<u8>>>)>();
         std::thread::Builder::new()
             .name("office-engine-stdin".into())
             .spawn(move || {
                 let mut writer = BufWriter::new(stdin);
                 while let Ok((req, payload)) = req_rx.recv() {
-                    match write_frame(&mut writer, &req, &payload) {
+                    let bytes = payload.as_deref().map_or(&[][..], Vec::as_slice);
+                    match write_frame(&mut writer, &req, bytes) {
                         Ok(()) => {}
                         Err(e) if e.kind() == io::ErrorKind::InvalidData => {
                             eprintln!("office: dropped oversized request to sidecar: {e}");
@@ -171,17 +173,27 @@ impl Sidecar {
         Ok(Self {
             requests: req_tx,
             child: child_slot,
+            child_pid,
+            gpu_lane_caps,
             #[cfg(windows)]
             _job: job,
         })
     }
 
-    pub(crate) fn send(&self, req: Request, payload: Vec<u8>) -> bool {
+    pub(crate) fn pid(&self) -> u32 {
+        self.child_pid
+    }
+
+    pub(crate) fn gpu_lane_caps(&self) -> Option<&GpuLaneCapabilities> {
+        self.gpu_lane_caps.as_ref()
+    }
+
+    pub(crate) fn send(&self, req: Request, payload: Option<Arc<Vec<u8>>>) -> bool {
         self.requests.send((req, payload)).is_ok()
     }
 
     pub(crate) fn shutdown(&self) {
-        self.requests.send((Request::Shutdown, Vec::new())).ok();
+        self.requests.send((Request::Shutdown, None)).ok();
         let proc = self.child.lock().ok().and_then(|mut g| g.take());
         if let Some(mut p) = proc {
             p.kill().ok();

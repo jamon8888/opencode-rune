@@ -78,6 +78,10 @@ mod native {
             waiting_toast: u64,
             rx: mpsc::Receiver<Outcome>,
         },
+        WaitingToastUpdated {
+            attempt: u64,
+            waiting_toast: u64,
+        },
         Finished(Outcome),
         ChannelClosed {
             attempt: u64,
@@ -89,7 +93,10 @@ mod native {
         BeginExport {
             attempt: u64,
         },
-        PulseWaiting,
+        PulseWaiting {
+            attempt: u64,
+            waiting_toast: u64,
+        },
         Complete {
             waiting_toast: u64,
             result: Result<PathBuf, String>,
@@ -97,14 +104,23 @@ mod native {
     }
 
     fn step(state: &mut ExportLogs, event: Event) -> Effect {
-        match (&state.phase, event) {
+        match (&mut state.phase, event) {
             (Phase::Idle, Event::Request) => {
                 state.next_attempt = state.next_attempt.wrapping_add(1);
                 Effect::BeginExport { attempt: state.next_attempt }
             }
-            (Phase::Exporting { .. }, Event::Request) => Effect::PulseWaiting,
+            (Phase::Exporting { attempt, waiting_toast, .. }, Event::Request) => {
+                Effect::PulseWaiting { attempt: *attempt, waiting_toast: *waiting_toast }
+            }
             (Phase::Idle, Event::Started { attempt, waiting_toast, rx }) => {
                 state.phase = Phase::Exporting { attempt, waiting_toast, rx };
+                Effect::None
+            }
+            (
+                Phase::Exporting { attempt, waiting_toast, .. },
+                Event::WaitingToastUpdated { attempt: a, waiting_toast: id },
+            ) if a == *attempt => {
+                *waiting_toast = id;
                 Effect::None
             }
             (Phase::Exporting { attempt, waiting_toast, .. }, Event::Finished(outcome))
@@ -134,8 +150,16 @@ mod native {
         pub(crate) fn export_logs(&mut self) {
             let effect = step(self.kernel.slots.get_mut(&EXPORT_LOGS), Event::Request);
             match effect {
-                Effect::PulseWaiting => {
-                    status_toast::waiting(self, t!("rune.exportLogs.exporting"));
+                Effect::PulseWaiting { attempt, waiting_toast: previous_toast } => {
+                    let waiting_toast =
+                        status_toast::waiting(self, t!("rune.exportLogs.exporting"));
+                    if waiting_toast != previous_toast {
+                        status_toast::dismiss_id(self, previous_toast);
+                        let _ = step(
+                            self.kernel.slots.get_mut(&EXPORT_LOGS),
+                            Event::WaitingToastUpdated { attempt, waiting_toast },
+                        );
+                    }
                 }
                 Effect::BeginExport { attempt } => {
                     let Some(downloads) = crate::dirs::downloads() else {
@@ -149,10 +173,18 @@ mod native {
                     let now = *self.now_ms;
                     let logs = crate::dirs::logs();
                     let server_logs = server_log_roots();
+                    let engine_profile = self.workspace_panes.browser.host.engine_profile_dir();
                     let waker = (*self.waker).clone();
                     let (tx, rx) = mpsc::channel();
                     let spawn = std::thread::Builder::new().name("export-logs".into()).spawn(move || {
-                        let result = write_archive(now, attempt, &downloads, logs.as_deref(), &server_logs);
+                        let result = write_archive(
+                            now,
+                            attempt,
+                            &downloads,
+                            logs.as_deref(),
+                            &server_logs,
+                            engine_profile.as_deref(),
+                        );
                         match &result {
                             Ok(path) => reveal(path),
                             Err(e) => eprintln!("export logs: {e}"),
@@ -262,6 +294,7 @@ mod native {
         downloads: &Path,
         logs: Option<&Path>,
         server_logs: &[PathBuf],
+        engine_profile: Option<&Path>,
     ) -> std::io::Result<PathBuf> {
         std::fs::create_dir_all(downloads)?;
         let stamp_str = stamp(now);
@@ -270,7 +303,7 @@ mod native {
             ".opencode-debug-{stamp_str}-{}-{attempt}.zip.part",
             std::process::id()
         ));
-        let write_result = write_zip(&temp, now, logs, server_logs);
+        let write_result = write_zip(&temp, now, logs, server_logs, engine_profile);
         if let Err(e) = write_result {
             drop(std::fs::remove_file(&temp));
             return Err(e);
@@ -307,6 +340,7 @@ mod native {
         now: i64,
         logs: Option<&Path>,
         server_logs: &[PathBuf],
+        engine_profile: Option<&Path>,
     ) -> std::io::Result<()> {
         let mut files = Vec::new();
         if let Some(dir) = logs {
@@ -314,6 +348,10 @@ mod native {
         }
         for (i, dir) in server_logs.iter().enumerate() {
             collect(dir, &format!("server-{}", i + 1), now, &mut files);
+        }
+        // Include only the host-side engine lifecycle logs (never Chromium debug.log / stderr, which can hold URLs).
+        if let Some(profile) = engine_profile {
+            collect_named(profile, "browser-engine", &["engine-host.log", "engine-host.prev.log"], now, &mut files);
         }
         let mut zip = Zip::new(File::create(dest)?, dos_time(now));
         let mut truncated: Vec<&str> = Vec::new();
@@ -370,9 +408,8 @@ mod native {
     }
 
     /// Every regular file under `dir` changed in the last day, named `<prefix>/<path in dir>`.
-    /// Skips symlinks, heap snapshots, and lock sentinels (on Windows `rune-perf` holds an
-    /// exclusive mandatory `LockFileEx` lock on `perf/.perf.lock`, which fails reads with
-    /// `ERROR_LOCK_VIOLATION`).
+    /// Skips symlinks, heap snapshots, and lock sentinels (e.g. historical `perf/.perf.lock`
+    /// files or active Windows mandatory locks that fail reads with `ERROR_LOCK_VIOLATION`).
     fn collect(dir: &Path, prefix: &str, now: i64, out: &mut Vec<Entry>) {
         let Ok(entries) = std::fs::read_dir(dir) else { return };
         for e in entries.flatten() {
@@ -401,6 +438,25 @@ mod native {
                 continue;
             }
             out.push(Entry { name, path });
+        }
+    }
+
+    fn collect_named(dir: &Path, prefix: &str, names: &[&str], now: i64, out: &mut Vec<Entry>) {
+        for &file_name in names {
+            let path = dir.join(file_name);
+            let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                continue;
+            }
+            let modified = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_millis() as i64);
+            if modified < now - WINDOW_MS {
+                continue;
+            }
+            out.push(Entry { name: format!("{prefix}/{file_name}"), path });
         }
     }
 

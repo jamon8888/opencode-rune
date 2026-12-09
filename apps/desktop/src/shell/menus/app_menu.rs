@@ -102,7 +102,7 @@ const MENUS: [(&str, opencode_i18n::Key, &[Row]); 6] = [
         it(opencode_i18n::key!("desktop.menu.toggleTerminal"), Act::ToggleTerminal, Keys::Plugin(crate::keymap::TERMINAL_TOGGLE)),
         None,
         it(opencode_i18n::key!("desktop.menu.reload"), Act::Reload, Keys::None),
-        it(opencode_i18n::key!("desktop.menu.toggleDeveloperTools"), Act::DevTools, Keys::None),
+        it(opencode_i18n::key!("desktop.menu.toggleDeveloperTools"), Act::DevTools, Keys::Command(Bind::Knobs)),
         None,
         it(opencode_i18n::key!("desktop.menu.actualSize"), Act::ActualSize, Keys::Fixed("Ctrl+0")),
         it(opencode_i18n::key!("desktop.menu.zoomIn"), Act::ZoomIn, Keys::Fixed("Ctrl++")),
@@ -156,10 +156,7 @@ fn glyph_button(s: &App, p: &Pal) -> El {
         .hover_motion(crate::view::INSTANT, crate::view::INSTANT)
         // Desktop remembers the focused field and puts it back for the Edit items.
         .keeps_text_selection()
-        .menu_button(KEY, |s: &mut App, tx: &mut Tx| {
-            tx.instant();
-            open_menu(s, tx);
-        })
+        .menu_button(KEY, open_menu)
         .child(icon(&ic::MENU, 16.0).color(if open { p.icon } else { p.icon_muted }))
 }
 
@@ -193,7 +190,7 @@ fn menu(s: &App) -> Menu {
                 && let Ok(kb) = bind.parse::<rune::Keybind>()
                 && let Some(chord) = kb.chords().first().copied()
             {
-                item = item.shortcut(crate::keymap::label(chord));
+                item = item.keycaps(crate::keymap::caps(chord)).shortcut(crate::keymap::label(chord));
             }
             item
         };
@@ -218,7 +215,7 @@ fn menu(s: &App) -> Menu {
             match row {
                 None => sub = sub.separator(),
                 Some((row_title, act, keys)) => {
-                    sub = sub.item(Item::new(id(m, r), opencode_i18n::I18N.text(*row_title)).shortcut(label(*keys)).enabled(enabled(s, *act)));
+                    sub = sub.item(Item::new(id(m, r), opencode_i18n::I18N.text(*row_title)).keycaps(caps(*keys)).shortcut(label(*keys)).enabled(enabled(s, *act)));
                     let slug = act_slug(*act);
                     for (idx, entry) in theirs.iter().enumerate() {
                         if !placed[idx]
@@ -306,6 +303,15 @@ fn label(keys: Keys) -> String {
     }
 }
 
+fn caps(keys: Keys) -> Vec<String> {
+    match keys {
+        Keys::None => Vec::new(),
+        Keys::Command(bind) => bind.keycaps(),
+        Keys::Plugin(bind) => bind.keycaps(),
+        Keys::Fixed(keys) => opencode_ui::keycap::split_label(keys),
+    }
+}
+
 /// Toggle Terminal needs a session, as Desktop's `terminal.toggle` command does, and Toggle
 /// Sidebar a sidebar, which top tabs don't have.
 fn enabled(s: &App, act: Act) -> bool {
@@ -350,8 +356,7 @@ pub(crate) fn run(s: &mut App, act: Act, tx: &mut Tx) {
             s.resync_view();
         }
         Act::DevTools => {
-            tx.instant();
-            s.diag.knobs.toggle();
+            crate::knobs::toggle(s, tx);
         }
         Act::ActualSize => s.zoom_by(0, tx),
         Act::ZoomIn => s.zoom_by(1, tx),

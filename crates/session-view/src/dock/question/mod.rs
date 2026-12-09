@@ -2,18 +2,22 @@
 //! open session waits on a question, the composer's surface morphs into it (`ComposerMorph`,
 //! `spring-height.tsx`): one card whose height springs on Desktop's `docks.morph` (0.4 s, no
 //! bounce) while the composer's face fades out and the question's fades up. The curves and
-//! timings are knobs (⌘⇧K → Question dock, `dock::knobs`) whose defaults are Desktop's.
+//! timings are knobs (⌥⇧⌘K → Question dock, `dock::knobs`) whose defaults are Desktop's.
 //! Answering or dismissing it, here or anywhere else, morphs it back with the draft as it was.
 //!
-//! Keys: ↑/↓ (Home/End) move the highlight, 1–9 pick, Space toggles, ↵ picks the highlighted
-//! answer and moves on (submitting on the last question), ←/→ and ⌘[ change question, ⌘↵ goes
-//! on or submits, Esc dismisses. A printable key on "Type your own answer" starts typing it.
-//! In the field, keys type (digits too), Esc leaves it, and ↑ on its first line goes up to the
-//! answer above. Submitting with a required question unanswered goes to that question.
+//! Keys: ↑/↓ (Home/End, plus ←/→ step-by-step in Classic) move the highlight, 1–9 pick (and
+//! advance on single-choice in composer mode), N+1 toggles custom in Classic or jumps with Tab/→
+//! straight to the custom answer field in composer mode, Space toggles, ↵ picks the highlighted
+//! answer and moves on (submitting on the last question), ⌘[ goes back, ⌘↵ goes on or submits, Esc
+//! dismisses. In composer mode a printable key starts typing the custom answer. In the field, keys
+//! type (digits too), Esc leaves it back to the answers (or Dismiss when there are none; a second
+//! Esc dismisses), and ↑ on its first line goes up to the answer above. Submitting with a required
+//! question unanswered goes to that question.
 //!
-//! A long question keeps to part of the pane (p273): the dock is at most ⌘⇧K → Question dock →
+//! A long question keeps to part of the pane (p273): the dock is at most ⌥⇧⌘K → Question dock →
 //! Max height of the pane it sits in, so the timeline still shows above it.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 use opencode_kit::model::{Field, FieldKind, Pending};
@@ -24,6 +28,83 @@ use super::{DockHost, knobs, morph};
 
 mod classic;
 mod composer;
+mod composer_fold;
+
+/// Newly arrived questions ignore submit keys (`Enter`, `⌘↵` / `Ctrl+↵`, and single-choice `1–9`
+/// auto-submit in composer mode) for 800 ms unless the user first navigates or clicks inside the
+/// dock, so a key pressed just as a question pops up never submits inadvertently (`TYPING_PAUSE_MS`,
+/// `packages/app/src/session/requests/session-question-dock-classic.tsx:30,395-425`).
+pub const ARRIVAL_ENTER_GUARD_SECS: f64 = 0.8;
+
+#[derive(Clone, Debug, Default, PartialEq)]
+enum ArrivalGuardState {
+    #[default]
+    Idle,
+    Guarding {
+        form: String,
+        until: f64,
+    },
+    Ready {
+        form: String,
+    },
+}
+
+enum ArrivalGuardEvent<'a> {
+    Shown { form: &'a str, now: f64 },
+    Interacted { form: &'a str },
+    SubmitKey { form: &'a str, now: f64 },
+    Hidden,
+    Forget { form: &'a str },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ArrivalGuardEffect {
+    None,
+    BlockSubmit,
+    AllowSubmit,
+}
+
+impl ArrivalGuardState {
+    fn step(&mut self, event: ArrivalGuardEvent<'_>) -> ArrivalGuardEffect {
+        match event {
+            ArrivalGuardEvent::Shown { form, now } => {
+                let same = match self {
+                    Self::Guarding { form: cur, .. } | Self::Ready { form: cur } => cur == form,
+                    Self::Idle => false,
+                };
+                if !same {
+                    *self = Self::Guarding { form: form.to_owned(), until: now + ARRIVAL_ENTER_GUARD_SECS };
+                } else if let Self::Guarding { until, .. } = self
+                    && now >= *until
+                {
+                    *self = Self::Ready { form: form.to_owned() };
+                }
+                ArrivalGuardEffect::None
+            }
+            ArrivalGuardEvent::Interacted { form } => {
+                *self = Self::Ready { form: form.to_owned() };
+                ArrivalGuardEffect::None
+            }
+            ArrivalGuardEvent::SubmitKey { form, now } => match self {
+                Self::Guarding { form: cur, until } if cur == form && now < *until => ArrivalGuardEffect::BlockSubmit,
+                _ => {
+                    *self = Self::Ready { form: form.to_owned() };
+                    ArrivalGuardEffect::AllowSubmit
+                }
+            },
+            ArrivalGuardEvent::Hidden => {
+                *self = Self::Idle;
+                ArrivalGuardEffect::None
+            }
+            ArrivalGuardEvent::Forget { form } => {
+                if matches!(self, Self::Guarding { form: cur, .. } | Self::Ready { form: cur } if cur == form) {
+                    *self = Self::Idle;
+                }
+                ArrivalGuardEffect::None
+            }
+        }
+    }
+}
 
 /// Whether the dock is Desktop's Classic one rather than the composer-integrated New question UI
 /// (`general.questionComposer`, `opencode#66825`).
@@ -33,6 +114,13 @@ pub fn classic<S: DockHost>(s: &S) -> bool {
 
 /// The question's face, Classic or composer-integrated (`opencode#66825`).
 pub fn face<S: DockHost>(s: &S, p: &crate::palette::Pal) -> Option<Vec<rune::El>> {
+    match asking(s) {
+        Some(f) => s.dock().note_shown(&f.id, s.clock()),
+        None => {
+            s.dock().note_hidden();
+            return None;
+        }
+    }
     if classic(s) { classic::face(s, p) } else { composer::face(s, p) }
 }
 
@@ -47,12 +135,26 @@ pub struct Dock {
     pub typed: HashMap<String, TextEdit>,
     /// `form/key`s whose typed answer counts.
     custom: HashSet<String>,
-    /// The Classic dock folded down to its question (the header's chevron).
+    /// The dock folded down to its question header (Classic chevron or composer header fold,
+    /// `opencode#68559`).
     pub minimized: bool,
     /// The dock's last input was a key, so the highlighted answer shows its focus ring.
     keyboard: bool,
     /// Highlighted preset option index in composer mode (`activeOption`, `opencode#66825`).
     active_option: Option<usize>,
+    /// Pointer currently over the composer-mode question header (`opencode#68559`).
+    pub(super) header_hovered: bool,
+    /// Pointer currently over non-fold actions in the composer-mode header (`opencode#68559`).
+    pub(super) header_actions_hovered: bool,
+    /// Keyboard focus currently visible on the composer-mode open fold toggle (`opencode#68559`).
+    pub(super) fold_focused: bool,
+    /// Question tab index whose answer failed validation and displays its problem (`opencode#67999`).
+    checked: Option<usize>,
+    /// Single-slot FIFO permission queue state pinning the active permission request until
+    /// resolved, cancelled, or switched away from.
+    pub permission: super::permission::QueueState,
+    /// Explicit arrival Enter-guard state machine (`TYPING_PAUSE_MS` = 800 ms).
+    arrival_guard: RefCell<ArrivalGuardState>,
 }
 
 impl Dock {
@@ -61,11 +163,41 @@ impl Dock {
         self.custom.contains(key)
     }
 
+    /// Whether `form` is currently folded down to its question header.
+    pub fn is_minimized(&self, form: &str) -> bool {
+        self.form == form && self.minimized
+    }
+
+    pub(super) fn note_shown(&self, form: &str, now: f64) {
+        let _ = self.arrival_guard.borrow_mut().step(ArrivalGuardEvent::Shown { form, now });
+    }
+
+    pub(super) fn note_hidden(&self) {
+        let _ = self.arrival_guard.borrow_mut().step(ArrivalGuardEvent::Hidden);
+    }
+
+    pub(super) fn note_interacted(&self, form: &str) {
+        let _ = self.arrival_guard.borrow_mut().step(ArrivalGuardEvent::Interacted { form });
+    }
+
+    pub(super) fn allow_submit_key(&self, form: &str, now: f64) -> bool {
+        self.arrival_guard.borrow_mut().step(ArrivalGuardEvent::SubmitKey { form, now }) == ArrivalGuardEffect::AllowSubmit
+    }
+
     pub fn forget(&mut self, form: &str) {
         let prefix = format!("{form}/");
         self.picks.retain(|k, _| !k.starts_with(&prefix));
         self.typed.retain(|k, _| !k.starts_with(&prefix));
         self.custom.retain(|k| !k.starts_with(&prefix));
+        if self.form == form {
+            self.form.clear();
+            self.minimized = false;
+            self.checked = None;
+        }
+        let _ = self.arrival_guard.get_mut().step(ArrivalGuardEvent::Forget { form });
+        if matches!(&self.permission, super::permission::QueueState::Showing { request_id, .. } if request_id == form) {
+            super::permission::step(&mut self.permission, super::permission::QueueEvent::Clear);
+        }
     }
 
     pub fn typed_mut(&mut self, form: &str, key: &str) -> &mut TextEdit {
@@ -128,6 +260,9 @@ pub(super) fn focus_in_options(focused: Option<&str>) -> bool {
 /// or the first option in Classic mode.
 pub fn initial_focus<S: DockHost>(s: &S) -> String {
     let Some(f) = asking(s) else { return "q-opt-0".to_owned() };
+    if s.dock().is_minimized(&f.id) {
+        return "q-minimize".to_owned();
+    }
     let (tab, _) = place(s, &f);
     let n = rows(&f.fields[tab]).len();
     if classic(s) {
@@ -190,11 +325,11 @@ pub fn enter(ev: &KeyEvent, submit: SubmitKey) -> Option<Enter> {
 
 /// How the Next and Submit buttons show the submit key (`questionSubmitShortcuts`,
 /// `question-submit.ts:4-8`): ⏎ alone, or ⌘⏎ on a Mac and Ctrl+⏎ elsewhere.
-pub(super) fn submit_hint(submit: SubmitKey) -> String {
+pub(super) fn submit_keys(submit: SubmitKey) -> Vec<String> {
     match submit {
-        SubmitKey::Enter => "⏎".to_owned(),
-        SubmitKey::ModEnter if cfg!(target_os = "macos") => "⌘⏎".to_owned(),
-        SubmitKey::ModEnter => format!("{}+⏎", opencode_i18n::t!("common.key.ctrl")),
+        SubmitKey::Enter => vec!["⏎".to_owned()],
+        SubmitKey::ModEnter if cfg!(target_os = "macos") => vec!["⌘".to_owned(), "⏎".to_owned()],
+        SubmitKey::ModEnter => vec![opencode_i18n::t!("common.key.ctrl").to_owned(), "⏎".to_owned()],
     }
 }
 
@@ -212,6 +347,43 @@ pub fn has_custom(f: &Field) -> bool {
 
 fn count(f: &Field) -> usize {
     rows(f).len() + has_custom(f) as usize
+}
+
+/// Why a question's answer would be rejected by the server (`questionProblem`, `question-machine.ts:21-25`, `opencode#67999`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Problem {
+    Required,
+    Min(usize),
+    Max(usize),
+}
+
+pub(super) fn problem<S: DockHost>(s: &S, f: &Form, tab: usize) -> Option<Problem> {
+    let field = &f.fields[tab];
+    let k = f.key(tab);
+    let d = s.dock();
+    let picks_len = d.picks.get(&k).map_or(0, Vec::len);
+    let custom_len = usize::from(d.custom_on(&k) && d.typed.get(&k).is_some_and(|t| !t.text.trim().is_empty()));
+    let count = picks_len + custom_len;
+    if count == 0 {
+        if !field.required {
+            return None;
+        }
+        return Some(match field.min_items {
+            Some(min) if min > 1 => Problem::Min(min),
+            _ => Problem::Required,
+        });
+    }
+    if let Some(min) = field.min_items
+        && count < min
+    {
+        return Some(Problem::Min(min));
+    }
+    if let Some(max) = field.max_items
+        && count > max
+    {
+        return Some(Problem::Max(max));
+    }
+    None
 }
 
 /// The question form the open session waits on.
@@ -261,6 +433,8 @@ fn dock<'a, S: DockHost>(s: &'a mut S, f: &Form) -> &'a mut Dock {
         let d = s.dock_mut();
         (d.form, d.tab, d.focus) = (f.id.clone(), 0, focus);
         (d.minimized, d.keyboard, d.active_option) = (false, false, Some(focus));
+        (d.header_hovered, d.header_actions_hovered, d.fold_focused) = (false, false, false);
+        d.checked = None;
     }
     s.dock_mut()
 }
@@ -345,12 +519,42 @@ pub fn go_last<S: DockHost>(s: &mut S) {
     d.focus = focus;
 }
 
+/// Focuses the arriving question's initial control (and marks `q-input` editing on `n == 0`) when
+/// the dock morphs in over the composer or replaces a closed request.
+pub(super) fn focus_on_morph<S: DockHost>(s: &mut S, from_composer: bool, tx: &mut Tx) {
+    let Some(f) = asking(s) else { return };
+    if !busy(s, &f) && (from_composer || focus_in_dock(tx.focused()) || tx.focus_within("composer")) {
+        let target = initial_focus(s);
+        let (tab, _) = place(s, &f);
+        let n = rows(&f.fields[tab]).len();
+        let is_classic = classic(s);
+        let minimized = dock(s, &f).is_minimized(&f.id);
+        if target == "q-input" {
+            dock(s, &f).active_option = None;
+            classic::enter_field(s, &f, tab);
+        } else if !is_classic && n > 0 && !minimized {
+            let rest = composer::resting_option(s, &f, tab).min(n - 1);
+            let d = dock(s, &f);
+            (d.focus, d.active_option) = (rest, Some(rest));
+        }
+        tx.focus_when_shown(target, tx.focus_visible());
+    }
+}
+
 /// Leaves the typed answer's field as Esc does (the storybook's Custom answer story).
 pub fn leave_field<S: DockHost>(s: &mut S) {
     let Some(f) = asking(s) else { return };
     let (tab, _) = place(s, &f);
-    stop_typing(s, &f, tab);
-    dock(s, &f).focus = rows(&f.fields[tab]).len();
+    blur_typing(s, &f, tab);
+    let n = rows(&f.fields[tab]).len();
+    if !classic(s) && n > 0 {
+        let rest = composer::resting_option(s, &f, tab).min(n - 1);
+        let d = dock(s, &f);
+        d.focus = rest;
+        d.active_option = Some(rest);
+    } else {
+        dock(s, &f).focus = n;
+    }
 }
 
 fn answered<S: DockHost>(s: &S, f: &Form, tab: usize) -> bool {
@@ -377,7 +581,7 @@ fn commit_typing<S: DockHost>(s: &mut S, f: &Form, tab: usize) {
 }
 
 /// Blurs `tab`'s custom-answer field without promoting an uncommitted IME composition into a
-/// custom answer (when the user explicitly chooses a single-choice preset or toggles custom off).
+/// custom answer (on `Escape`, choosing a single-choice preset, or toggling custom off).
 fn blur_typing<S: DockHost>(s: &mut S, f: &Form, tab: usize) {
     if let Some(t) = s.dock_mut().typed.get_mut(&f.key(tab)) {
         t.cancel_composition();
@@ -457,13 +661,23 @@ fn jump<S: DockHost>(s: &mut S, f: &Form, tab: usize, tx: &mut Tx) {
     }
     stop_typing(s, f, from);
     let focus = pick_focus(s, f, tab);
+    let minimized = s.dock().is_minimized(&f.id);
     let d = dock(s, f);
     d.tab = tab;
     d.focus = focus;
     d.active_option = Some(focus);
+    // Switching questions springs height on `docks.morph` (`session-question-dock-classic.tsx`,
+    // `opencode#68559`). Folded, focus stays on the dash that was pressed instead of landing in
+    // hidden answers.
+    tx.animated();
     tx.motion_curve(knobs::morph(s.knobs()));
-    if !classic(s) {
-        composer::land(s, f, tab, tx);
+    tx.follow_edge();
+    if !minimized {
+        if classic(s) {
+            classic::land(s, f, tab, tx);
+        } else {
+            composer::land(s, f, tab, tx);
+        }
     }
 }
 
@@ -471,19 +685,44 @@ fn jump<S: DockHost>(s: &mut S, f: &Form, tab: usize, tx: &mut Tx) {
 fn next<S: DockHost>(s: &mut S, f: &Form, tx: &mut Tx) {
     let (tab, _) = place(s, f);
     commit_typing(s, f, tab);
-    if !f.last(tab) {
-        stop_typing(s, f, tab);
-        return jump(s, f, tab + 1, tx);
-    }
-    // Unanswered questions that may be skipped are left out, as Desktop does; a required one is
-    // where the reply goes next instead.
-    if s.dock().answer(&f.id, &f.fields).is_none() {
-        let gap = (0..f.fields.len()).find(|&t| !answered(s, f, t) && (f.fields[t].required || f.fields.len() == 1));
-        if let Some(t) = gap && t != tab {
-            stop_typing(s, f, tab);
-            jump(s, f, t, tx);
+    if !classic(s) {
+        // Validate the current question before advancing, and on the last question jump back to the
+        // first failing question (`session-question-dock-classic.tsx:677-700`, `opencode#67999`).
+        if problem(s, f, tab).is_some() {
+            dock(s, f).checked = Some(tab);
+            tx.instant();
+            return;
         }
-        return;
+        if !f.last(tab) {
+            dock(s, f).checked = None;
+            stop_typing(s, f, tab);
+            return jump(s, f, tab + 1, tx);
+        }
+        if let Some(bad) = (0..f.fields.len()).find(|&t| problem(s, f, t).is_some()) {
+            dock(s, f).checked = Some(bad);
+            if bad != tab {
+                stop_typing(s, f, tab);
+                jump(s, f, bad, tx);
+            }
+            tx.instant();
+            return;
+        }
+        dock(s, f).checked = None;
+    } else {
+        if !f.last(tab) {
+            stop_typing(s, f, tab);
+            return jump(s, f, tab + 1, tx);
+        }
+        // Unanswered questions that may be skipped are left out, as Desktop does; a required one is
+        // where the reply goes next instead.
+        if s.dock().answer(&f.id, &f.fields).is_none() {
+            let gap = (0..f.fields.len()).find(|&t| !answered(s, f, t) && (f.fields[t].required || f.fields.len() == 1));
+            if let Some(t) = gap && t != tab {
+                stop_typing(s, f, tab);
+                jump(s, f, t, tx);
+            }
+            return;
+        }
     }
     stop_typing(s, f, tab);
     s.dock_submit_form(&f.id);
@@ -531,7 +770,7 @@ pub fn reveal_focus<S: DockHost>(s: &S, tx: &mut Tx) {
     let Some(f) = asking(s) else { return };
     let (tab, focus) = place(s, &f);
     let field = &f.fields[tab];
-    let scope = format!("q-scroll-{tab}");
+    let scope = format!("q-scroll-{}-{tab}", f.id);
     if focus == 0 {
         tx.scroll_into_view_in(scope.clone(), format!("q-details-{tab}"));
     }

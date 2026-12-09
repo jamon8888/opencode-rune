@@ -163,6 +163,16 @@ pub struct Spot {
     pub path: String,
 }
 
+impl Spot {
+    /// Element key for this spot's open line-comment text field, unique across multi-file views.
+    pub fn field_key(&self) -> String {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::hash::DefaultHasher::new();
+        (self.surface as u8, &self.path).hash(&mut h);
+        format!("line-comment-field-{:016x}", h.finish())
+    }
+}
+
 /// One session's comments (`createCommentSessionState`).
 #[derive(Default)]
 pub struct SessionComments {
@@ -339,6 +349,7 @@ pub fn line_comment(host: &mut dyn LineCommentsHost, spot: &Spot, event: machine
     }
     if host.line_comments().version(&spot.session) != before {
         host.line_comments_mut().plus_quiet = true;
+        tx.follow_edge();
     }
 }
 
@@ -474,7 +485,8 @@ fn add_line_comment(host: &mut dyn LineCommentsHost, spot: &Spot, selection: Ran
         origin: Some(spot.surface.origin()),
         id: Some(id.clone()),
     });
-    if send && host.send_comment(key, tx).is_some() {
+    let from = spot.field_key();
+    if send && host.send_comment(key, Some(&from), tx).is_some() {
         remove_line_comment(host, &spot.session, &id);
     }
 }
@@ -502,7 +514,8 @@ fn update_line_comment(host: &mut dyn LineCommentsHost, spot: &Spot, id: &str, s
             key = Some(item.key);
         }
     }
-    if send && let Some(key) = key && host.send_comment(key, tx).is_some() {
+    let from = spot.field_key();
+    if send && let Some(key) = key && host.send_comment(key, Some(&from), tx).is_some() {
         remove_line_comment(host, &spot.session, id);
     }
 }

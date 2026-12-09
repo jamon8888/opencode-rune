@@ -33,21 +33,25 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
-struct AbortInner {
-    aborted: bool,
-    agent: Option<ureq::Agent>,
+enum AbortState {
+    #[default]
+    Armed,
+    Registered(ureq::Agent),
+    Aborted,
 }
 
 #[cfg(target_arch = "wasm32")]
 #[derive(Default)]
-struct AbortInner {
-    aborted: bool,
+enum AbortState {
+    #[default]
+    Armed,
+    Aborted,
 }
 
 /// Cancellation handle for one held `attach` or `tunnel.read` HTTP exchange.
 #[derive(Clone, Default)]
 pub struct AbortHandle {
-    inner: Arc<Mutex<AbortInner>>,
+    inner: Arc<Mutex<AbortState>>,
 }
 
 impl AbortHandle {
@@ -56,7 +60,10 @@ impl AbortHandle {
     }
 
     pub fn is_aborted(&self) -> bool {
-        self.inner.lock().unwrap_or_else(PoisonError::into_inner).aborted
+        matches!(
+            *self.inner.lock().unwrap_or_else(PoisonError::into_inner),
+            AbortState::Aborted
+        )
     }
 
     /// Cancels the in-flight request immediately via `ureq::Agent::shutdown`, interrupting any
@@ -65,8 +72,10 @@ impl AbortHandle {
         #[cfg(not(target_arch = "wasm32"))]
         let agent = {
             let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-            g.aborted = true;
-            g.agent.take()
+            match std::mem::replace(&mut *g, AbortState::Aborted) {
+                AbortState::Registered(agent) => Some(agent),
+                AbortState::Armed | AbortState::Aborted => None,
+            }
         };
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(a) = agent {
@@ -74,23 +83,26 @@ impl AbortHandle {
         }
         #[cfg(target_arch = "wasm32")]
         {
-            self.inner.lock().unwrap_or_else(PoisonError::into_inner).aborted = true;
+            *self.inner.lock().unwrap_or_else(PoisonError::into_inner) = AbortState::Aborted;
         }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     fn register_agent(&self, agent: &ureq::Agent) -> bool {
         let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        if g.aborted {
+        if matches!(*g, AbortState::Aborted) {
             return false;
         }
-        g.agent = Some(agent.clone());
+        *g = AbortState::Registered(agent.clone());
         true
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     fn clear_agent(&self) {
-        self.inner.lock().unwrap_or_else(PoisonError::into_inner).agent = None;
+        let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if matches!(*g, AbortState::Registered(_)) {
+            *g = AbortState::Armed;
+        }
     }
 }
 
@@ -110,7 +122,7 @@ pub fn rpc_path(method: &str, location: &LocationRef) -> String {
 /// Parses structured `_tag` / `type` before falling back to untagged `404 | 405 | 501`
 /// `Unsupported` so domain 404s (`SessionNotFoundError`, `LocationNotFoundError`) are preserved.
 pub fn classify_error(method: &str, path: &str, status: u16, body: &[u8]) -> RpcCallError {
-    let parsed: Option<Value> = serde_json::from_slice(body).ok();
+    let parsed: Option<Value> = crate::json::from_slice(body).ok();
     let tag = parsed.as_ref().and_then(|v| v.get("_tag")).and_then(Value::as_str);
     let err_type = parsed.as_ref().and_then(|v| v.get("type")).and_then(Value::as_str);
     let msg = parsed
@@ -160,7 +172,7 @@ pub fn classify_attach_error(status: u16, body: &[u8]) -> AttachOutcome {
         // Stop infinite 30 s retries on auth/permission failure; wake on reconnect/user action.
         return AttachOutcome::Unavailable;
     }
-    let parsed: Option<Value> = serde_json::from_slice(body).ok();
+    let parsed: Option<Value> = crate::json::from_slice(body).ok();
     let tag = parsed.as_ref().and_then(|v| v.get("_tag")).and_then(Value::as_str);
     let err_type = parsed.as_ref().and_then(|v| v.get("type")).and_then(Value::as_str);
     let msg = parsed.as_ref().and_then(|v| v.get("message")).and_then(Value::as_str);
@@ -204,7 +216,7 @@ impl Server {
         if ans.body.is_empty() {
             return Ok(Value::Null);
         }
-        let val: Value = serde_json::from_slice(&ans.body)
+        let val: Value = crate::json::from_slice(&ans.body)
             .map_err(|e| RpcCallError::Internal(format!("Invalid JSON from browser.{method}: {e}")))?;
         Ok(val.get("output").cloned().unwrap_or(Value::Null))
     }
@@ -282,7 +294,7 @@ impl Server {
         if status >= 300 {
             return Err(classify_error("command", &path, status, &body));
         }
-        let val: Value = serde_json::from_slice(&body)
+        let val: Value = crate::json::from_slice(&body)
             .map_err(|e| RpcCallError::Internal(format!("Invalid JSON from browser.command: {e}")))?;
         let out = val.get("output").cloned().unwrap_or(Value::Null);
         let cmd: Command = serde_json::from_value(out)
@@ -337,7 +349,7 @@ impl Server {
             let err = classify_error("tunnel.ticket", &path, status, &body);
             return Err(classify_ticket_error(&err.to_string(), Some(status)));
         }
-        let val: Value = serde_json::from_slice(&body).map_err(|e| {
+        let val: Value = crate::json::from_slice(&body).map_err(|e| {
             TunnelUpgradeError::new(
                 TunnelUpgradeFailureKind::Protocol,
                 format!("Invalid JSON from tunnel.ticket: {e}"),
@@ -434,7 +446,7 @@ impl Server {
         if status >= 300 {
             return Err(classify_error("tunnel.open", &path, status, &body));
         }
-        let val: Value = serde_json::from_slice(&body)
+        let val: Value = crate::json::from_slice(&body)
             .map_err(|e| RpcCallError::Internal(format!("Invalid JSON from tunnel.open: {e}")))?;
         val.get("output")
             .and_then(Value::as_str)
@@ -547,7 +559,7 @@ impl Server {
         if status >= 300 {
             return Err(classify_error("tunnel.read", &path, status, &body));
         }
-        let val: Value = serde_json::from_slice(&body)
+        let val: Value = crate::json::from_slice(&body)
             .map_err(|e| RpcCallError::Internal(format!("Invalid JSON from tunnel.read: {e}")))?;
         let out = val.get("output").unwrap_or(&Value::Null);
         let data_b64 = out.get("data").and_then(Value::as_str).unwrap_or("");
@@ -579,7 +591,7 @@ impl Server {
         };
         match self.abortable_post(&path, &payload, abort, None) {
             Ok((status, body)) if status < 300 => {
-                let output = serde_json::from_slice::<Value>(&body)
+                let output = crate::json::from_slice::<Value>(&body)
                     .ok()
                     .and_then(|v| v.get("output").and_then(Value::as_str).map(str::to_owned));
                 match output.as_deref() {
@@ -617,19 +629,24 @@ impl Server {
         if abort.is_aborted() {
             return Err(RpcCallError::Aborted);
         }
+        let is_loopback = http::loopback(&self.base);
         let mut config_builder = net_trust::agent_config_for(&self.base)
             .http_status_as_error(false)
             .max_redirects(0)
             .max_idle_connections(0)
             .timeout_connect(Some(CONNECT_TIMEOUT));
+        if !is_loopback {
+            config_builder = config_builder.timeout_resolve(Some(CONNECT_TIMEOUT));
+        }
         if let Some(t) = timeout {
             config_builder = config_builder.timeout_global(Some(t));
         }
-        let agent: ureq::Agent = if http::loopback(&self.base) {
-            config_builder.proxy(None).build().into()
+        let config = if is_loopback {
+            config_builder.proxy(None).build()
         } else {
-            config_builder.build().into()
+            config_builder.build()
         };
+        let agent: ureq::Agent = net_trust::build_agent(config);
         if !abort.register_agent(&agent) {
             agent.shutdown();
             return Err(RpcCallError::Aborted);
@@ -662,6 +679,9 @@ impl Server {
                     WireKind::Dropped(e.to_string()),
                 )));
             }
+            if abort.is_aborted() {
+                return Err(RpcCallError::Aborted);
+            }
             if body.len() as u64 > limit {
                 return Err(RpcCallError::InvalidInput(format!(
                     "Response from {path} exceeded {limit} byte cap."
@@ -688,6 +708,9 @@ impl Server {
         let ans = self
             .exchange("POST", path, Some(payload), timeout.or(Some(SHORT_TIMEOUT)), &[])
             .map_err(RpcCallError::Transport)?;
+        if abort.is_aborted() {
+            return Err(RpcCallError::Aborted);
+        }
         if ans.status < 300 && ans.body.len() as u64 > ok_limit {
             return Err(RpcCallError::InvalidInput(format!(
                 "Response from {path} exceeded {ok_limit} byte cap."
@@ -711,12 +734,27 @@ fn classify_ticket_error(message: &str, status: Option<u16>) -> TunnelUpgradeErr
             None => TunnelUpgradeError::new(TunnelUpgradeFailureKind::Auth, msg),
         };
     }
-    if lower.contains("cert")
-        || lower.contains("ssl")
-        || lower.contains("tls")
-        || lower.contains("self-signed")
-        || lower.contains("self_signed")
-        || lower.contains("unable to verify")
+    if matches!(status, Some(404 | 405 | 501))
+        || lower.contains("rpc.not_found")
+        || lower.contains("sessionnotfound")
+        || lower.contains("session not found")
+        || lower.contains("stream tunnel is disabled")
+    {
+        let msg = format!("Browser stream ticket is not supported for this attachment: {message}");
+        return match status {
+            Some(s) => TunnelUpgradeError::with_status(TunnelUpgradeFailureKind::Protocol, msg, s),
+            None => TunnelUpgradeError::new(TunnelUpgradeFailureKind::Protocol, msg),
+        };
+    }
+    let is_transient_io =
+        lower.contains("connection reset") || lower.contains("unexpected eof") || lower.contains("broken pipe") || lower.contains("timed out");
+    if !is_transient_io
+        && (lower.contains("cert")
+            || lower.contains("self-signed")
+            || lower.contains("self_signed")
+            || lower.contains("unable to verify")
+            || lower.contains("unknown issuer")
+            || lower.contains("hostname mismatch"))
     {
         return TunnelUpgradeError::new(
             TunnelUpgradeFailureKind::Tls,

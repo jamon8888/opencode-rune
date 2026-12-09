@@ -1,9 +1,13 @@
 //! A draft's document: all of it, not only its words. Its text (a plain string when that's all
-//! it holds, as before), shell mode, caret, `@` pills, files named by path, context lines,
+//! it holds, as before), shell mode, `@` pills, files named by path, context lines,
 //! quotes and comment cards, and its images and files by content hash: their bytes go once into
 //! the database's `blob` table (hashed on the storage thread, never the UI's) and the document
 //! names them as Desktop's drafts do (`{ blob: { id } }`, which the blob sweep counts as
 //! referenced). Desktop keeps the same pieces in its `ComposerStore`; Rune kept only the words.
+//!
+//! Volatile `caret` positions stay in memory only (`Parked::caret` / `Restore::edits`) and are
+//! omitted when encoding so arrow-key and click moves never append to the mmap draft journal;
+//! legacy stored `"caret"` fields are still read by [`decode`].
 //!
 //! A restored draft's files read their bytes back on the storage thread and land in the draft
 //! (shown or parked) when they arrive; until then their entries are written through unchanged,
@@ -11,6 +15,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use opencode_kit::client::PathAttachment;
@@ -28,6 +33,8 @@ pub struct Blobs {
     asked: HashSet<usize>,
     /// Answers from the storage thread, for the next poll.
     arrived: Arc<Mutex<Vec<Arrival>>>,
+    /// Lock-free flag set after pushing into `arrived` so idle polls skip locking the mutex.
+    has_arrived: Arc<AtomicBool>,
     /// Restored files whose bytes are still on their way, by draft key: their entries as stored.
     pending: HashMap<String, Vec<Value>>,
     /// Grows when what the drafts' documents name changes (an id known, a file in).
@@ -58,6 +65,18 @@ impl Blobs {
     pub fn pending_keys(&self) -> impl Iterator<Item = &String> + '_ {
         self.pending.keys()
     }
+
+    /// Lock-free check whether storage answers are queued (avoids atomic writes on idle frames).
+    pub(crate) fn has_arrived(&self) -> bool {
+        self.has_arrived.load(Ordering::Acquire)
+    }
+
+    fn insert_id(&mut self, at: usize, weak: Weak<[u8]>, id: String) {
+        if self.ids.len() >= 64 {
+            self.ids.retain(|_, (w, _)| w.strong_count() > 0);
+        }
+        self.ids.insert(at, (weak, id));
+    }
 }
 
 /// A draft's pieces besides its words, borrowed where they live (the composer's own for the
@@ -84,13 +103,16 @@ impl<'a> Parts<'a> {
         }
     }
 
-    /// Anything to keep beside `text`: pills and a caret only mean something with words.
+    /// Anything to keep beside `text`: pills only mean something with words.
+    /// Volatile `caret` is excluded from persisted draft documents so arrow-key and click
+    /// moves never append to the mmap draft journal or wake FTS5; in-memory `Parked::caret`
+    /// and `Restore::edits` still preserve caret position across tab switches.
     pub fn any(&self, text: &str) -> bool {
         !self.files.is_empty()
             || !self.paths.is_empty()
             || !self.context.is_empty()
             || !self.quotes.is_empty()
-            || (!text.trim().is_empty() && (!self.pills.is_empty() || self.caret.is_some_and(|c| c != text.len())))
+            || (!text.trim().is_empty() && !self.pills.is_empty())
     }
 }
 
@@ -100,8 +122,6 @@ struct Doc<'a> {
     text: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     mode: Option<&'static str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    caret: Option<usize>,
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
     pills: &'a [(usize, usize, &'a str)],
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
@@ -140,7 +160,6 @@ pub fn encode(text: &str, shell: bool, parts: Option<Parts<'_>>, blobs: &Blobs, 
     let doc = Doc {
         text,
         mode: shell.then_some("shell"),
-        caret: p.caret.filter(|&c| c != text.len()),
         pills: &p.pills,
         paths: p.paths,
         context: p.context.iter().map(|c| json!({ "path": c.path, "start": c.start, "end": c.end })).collect(),
@@ -195,16 +214,17 @@ pub(crate) fn read_draft_files(host: &mut dyn RestoreHost, key: &str, stored: Ve
     if stored.is_empty() {
         return;
     }
-    let arrived = {
+    let (arrived, has_arrived) = {
         let blobs = &mut host.restore_mut().blobs;
         blobs.pending.insert(key.to_owned(), stored.clone());
-        blobs.arrived.clone()
+        (blobs.arrived.clone(), blobs.has_arrived.clone())
     };
     let wake = host.waker();
     let key = key.to_owned();
     host.with_storage(Box::new(move |s| {
         for entry in stored {
-            let (arrived, wake, draft) = (arrived.clone(), wake.clone(), key.clone());
+            let (arrived, has_arrived, wake, draft) =
+                (arrived.clone(), has_arrived.clone(), wake.clone(), key.clone());
             let id = entry["blob"]["id"].as_str().unwrap_or_default().to_owned();
             s.documents().get_blob(
                 &id,
@@ -218,6 +238,7 @@ pub(crate) fn read_draft_files(host: &mut dyn RestoreHost, key: &str, stored: Ve
                         })
                     });
                     arrived.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(Arrival::Read { draft, entry, file });
+                    has_arrived.store(true, Ordering::Release);
                     if let Some(w) = wake {
                         w();
                     }
@@ -243,21 +264,25 @@ pub fn poll_draft_files(host: &mut dyn RestoreHost) -> bool {
     if !fresh.is_empty() {
         let wake = host.waker();
         for bytes in fresh {
-            let arrived = {
+            let (arrived, has_arrived) = {
                 let blobs = &mut host.restore_mut().blobs;
                 blobs.asked.insert(address(&bytes));
-                blobs.arrived.clone()
+                (blobs.arrived.clone(), blobs.has_arrived.clone())
             };
             let wake = wake.clone();
             host.with_storage(Box::new(move |s| {
                 let (at, weak) = (address(&bytes), Arc::downgrade(&bytes));
                 let id = s.documents().put_blob(bytes);
                 arrived.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(Arrival::Stored { at, bytes: weak, id });
+                has_arrived.store(true, Ordering::Release);
                 if let Some(w) = wake {
                     w();
                 }
             }));
         }
+    }
+    if !host.restore().blobs.has_arrived() || !host.restore().blobs.has_arrived.swap(false, Ordering::AcqRel) {
+        return false;
     }
     let arrived = std::mem::take(&mut *host.restore().blobs.arrived.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
     if arrived.is_empty() {
@@ -270,7 +295,7 @@ pub fn poll_draft_files(host: &mut dyn RestoreHost) -> bool {
             Arrival::Stored { at, bytes, id } => {
                 let blobs = &mut host.restore_mut().blobs;
                 blobs.asked.remove(&at);
-                blobs.ids.insert(at, (bytes, id));
+                blobs.insert_id(at, bytes, id);
             }
             Arrival::Read { draft, entry, file } => {
                 {
@@ -284,7 +309,7 @@ pub fn poll_draft_files(host: &mut dyn RestoreHost) -> bool {
                 }
                 let Some(file) = file else { continue };
                 let id = entry["blob"]["id"].as_str().unwrap_or_default().to_owned();
-                host.restore_mut().blobs.ids.insert(address(&file.bytes), (Arc::downgrade(&file.bytes), id));
+                host.restore_mut().blobs.insert_id(address(&file.bytes), Arc::downgrade(&file.bytes), id);
                 if crate::parked::composer_holds(host, &draft) {
                     host.push_attach_file(file);
                     shown = true;

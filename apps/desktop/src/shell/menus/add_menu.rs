@@ -21,8 +21,6 @@ use crate::slash::Slash;
 use crate::{App, Route, Source};
 use opencode_i18n::t;
 
-const SHORTCUT: rune::TextStyle = rune::TextStyle::new(11.0, 530.0).lh(11.0);
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Item {
     Attach,
@@ -52,12 +50,12 @@ impl Item {
         }
     }
 
-    fn shortcut(self) -> String {
+    fn keycaps(self) -> Vec<String> {
         match self {
-            Item::Attach => crate::keymap::Bind::Attach.label(),
-            Item::Commands => "/".into(),
-            Item::Context => "@".into(),
-            Item::Shell => "!".into(),
+            Item::Attach => crate::keymap::Bind::Attach.keycaps(),
+            Item::Commands => vec!["/".into()],
+            Item::Context => vec!["@".into()],
+            Item::Shell => vec!["!".into()],
         }
     }
 }
@@ -304,7 +302,7 @@ impl App {
                     prompt.delivery = Some(if queue { Delivery::Queue } else { Delivery::Steer });
                 }
                 let switched = (prompt.delivery != Some(Delivery::Queue)).then(|| prompt.model.clone()).flatten();
-                let staged = self.session(&id).and_then(|i| i.revert.as_ref()).is_some();
+                let staged = self.session(&id).is_some_and(opencode_kit::model::SessionInfo::has_revert);
                 let w = if staged {
                     Write::SendFromRevert { session: id.clone(), prompt }
                 } else {
@@ -331,7 +329,13 @@ impl App {
                 return;
             }
         }
-        tx.instant();
+        if session_view::TimelineHost::smooth_timeline(self) {
+            tx.animated();
+            tx.motion(opencode_ui::roll::SLIDE);
+            tx.follow_edge();
+        } else {
+            tx.instant();
+        }
         self.composer.clear();
         self.composer_ext.attach.files.clear();
     }
@@ -356,7 +360,13 @@ impl App {
         }
         let w = Write::Shell { session: id, id: Some(opencode_kit::client::message_id()), command };
         if self.write(w) {
-            tx.instant();
+            if session_view::TimelineHost::smooth_timeline(self) {
+                tx.animated();
+                tx.motion(opencode_ui::roll::SLIDE);
+                tx.follow_edge();
+            } else {
+                tx.instant();
+            }
             self.composer.clear();
             self.exit_shell();
         }
@@ -382,7 +392,7 @@ pub fn trigger(s: &App, p: &Pal) -> El {
         .focus_inset(p)
         .hover_motion(session_view::style::INSTANT, session_view::style::INSTANT)
         .child(icon(&ic::PLUS, 16.0).color(if open { p.icon } else { p.icon_muted }))
-        .on_press_tx(|s: &mut App, tx: &mut Tx| {
+        .on_press(|s: &mut App, tx: &mut Tx| {
             if s.kernel.slots.get(&ADD_MENU).open() { s.close_add_menu(Close::Outside, tx) } else { s.open_add_menu(tx) }
             crate::popover::motion::toggled(&s.diag.knobs, tx, s.kernel.slots.get(&ADD_MENU).open());
         });
@@ -434,14 +444,14 @@ pub fn exit_shell_button(p: &Pal, wide: bool) -> El {
         // It shows and goes at once with all it holds, as Desktop's `<Show>` does.
         .transition(rune::Transition::none())
         .instant_changes()
-        .on_press_tx(|s: &mut App, tx: &mut Tx| {
+        .on_press(|s: &mut App, tx: &mut Tx| {
             s.exit_shell();
             if crate::auto_focus_composer(tx) {
                 s.composer.focused = true;
             }
         })
         .child(word)
-        .children(wide.then(|| crate::keymap::chips(p, vec![t!("common.key.esc").to_owned()])))
+        .children(wide.then(|| opencode_ui::keycap::chord(p, [t!("common.key.esc")], opencode_ui::keycap::Size::Sm, opencode_ui::keycap::Tone::Row)))
 }
 
 /// The menu over the + button, and the scrim that closes it as siblings so the anchored menu
@@ -468,8 +478,9 @@ pub fn menu(s: &App, p: &Pal) -> Option<[El; 2]> {
         .on_press(|_: &mut App| {});
     for item in Item::ALL {
         if item == Item::Commands {
-            // `menu-v2-separator`: edge to edge, through the menu's 2 pt inset.
-            menu = menu.child(el().key("add-separator").h(1.0).mt(2.0).mb(2.0).ml(-2.0).mr(-2.0).fill(p.border_muted));
+            // Edge-to-edge hairline through the menu's 2 pt inset with 4 pt vertical breathing room
+            // so a hovered neighbor row does not visually double against a 1 pt bar.
+            menu = menu.child(rune::hairline(p.border_muted).key("add-separator").my(4.0).mx(-2.0));
         }
         let active = s.kernel.slots.get(&ADD_MENU).active() == Some(item);
         menu = menu.child(
@@ -492,10 +503,13 @@ pub fn menu(s: &App, p: &Pal) -> Option<[El; 2]> {
                         s.add_menu(MenuEvent::Lit(item), tx);
                     }
                 })
-                .on_press_tx(move |s: &mut App, tx: &mut Tx| s.choose_add(item, tx))
+                .on_press(move |s: &mut App, tx: &mut Tx| s.choose_add(item, tx))
                 .child(text(item.label()).font(UI).color(p.text))
                 .child(spacer())
-                .child(row().key("shortcut").min_w(20.0).center().child(text(item.shortcut()).font(SHORTCUT).color(p.faint))),
+                .child({
+                    let tone = if active { opencode_ui::keycap::Tone::Selected } else { opencode_ui::keycap::Tone::Row };
+                    opencode_ui::keycap::chord(p, item.keycaps(), opencode_ui::keycap::Size::Md, tone).key("shortcut")
+                }),
         );
     }
     let scrim = el().key("add-dismiss")
@@ -504,7 +518,7 @@ pub fn menu(s: &App, p: &Pal) -> Option<[El; 2]> {
         .w_full()
         .h_full()
         .focusable(false)
-        .on_press_tx(|s: &mut App, tx: &mut Tx| {
+        .on_press(|s: &mut App, tx: &mut Tx| {
             tx.instant();
             s.close_add_menu(Close::Outside, tx);
         });

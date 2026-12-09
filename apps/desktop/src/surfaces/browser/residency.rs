@@ -92,41 +92,43 @@ pub fn can_hibernate_tab(app: &App, tab_id: u64, for_session_close: bool) -> boo
     if host.has_extension_popup_for(tab_id) {
         return false;
     }
-    if super::rpc::is_tab_or_session_busy(app, tab_id) {
-        return false;
-    }
     if host.is_tab_unthrottled(tab_id) {
         return false;
     }
     if t.url.is_empty() || t.url.eq_ignore_ascii_case("about:blank") || browser.openers.is_unnamed(tab_id) {
         return false;
     }
+    if !for_session_close {
+        // Additional O(1) blockers for idle background hibernation before scanning RPC sessions.
+        if host.visible_tabs().contains(&tab_id) || t.audible || t.inspecting {
+            return false;
+        }
+        if matches!(t.context, ContextKind::Private) {
+            return false;
+        }
+        if browser.overlay.active_for(tab_id)
+            || browser.active_app_reviews.borrow().contains_key(&tab_id)
+        {
+            return false;
+        }
+        if host.tab_has_notification_grant(tab_id) {
+            return false;
+        }
+        let has_media_grant = t.prompts.visit_permissions.iter().any(|((_, kind), setting)| {
+            *setting == SiteSetting::Allow
+                && matches!(kind, PermissionKind::Camera | PermissionKind::Microphone)
+        });
+        if has_media_grant {
+            return false;
+        }
+    }
+    if super::rpc::is_tab_or_session_busy(app, tab_id) {
+        return false;
+    }
     if for_session_close {
         // Explicit session close/archive intentionally hibernates `ContextKind::Private` and
         // `RemoteServer` tabs too (matching official `pane-machine.ts` `release-pages` disposal).
         return true;
-    }
-    // Additional blockers for idle background hibernation while the session stays open.
-    if host.visible_tabs().contains(&tab_id) || t.audible || t.inspecting {
-        return false;
-    }
-    if host.tab_has_notification_grant(tab_id) {
-        return false;
-    }
-    let has_media_grant = t.prompts.visit_permissions.iter().any(|((_, kind), setting)| {
-        *setting == SiteSetting::Allow
-            && matches!(kind, PermissionKind::Camera | PermissionKind::Microphone)
-    });
-    if has_media_grant {
-        return false;
-    }
-    if browser.overlay.active_for(tab_id)
-        || browser.active_app_reviews.borrow().contains_key(&tab_id)
-    {
-        return false;
-    }
-    if matches!(t.context, ContextKind::Private) {
-        return false;
     }
     // Keep the last live tab of an open `RemoteServer` at Tier 2 Freeze so remote cookies survive.
     if let ContextKind::RemoteServer { server_id, .. } = &t.context {
@@ -321,31 +323,69 @@ impl App {
     /// `Hidden`/`Frozen` tabs reaching [`HIBERNATE_AFTER`]. Read-only fast exit when disconnected
     /// or when no tab is due so `Tracked<BrowserPane>` is never dirtied needlessly.
     pub fn tick_browser_residency(&mut self) {
-        let host = &self.workspace_panes.browser.host;
-        if !host.has_live_sidecar() || !host.engine_tab_hibernation() {
+        let connected = rune::Tracked::untracked(&self.workspace_panes.browser)
+            .host
+            .has_live_sidecar();
+        self.tick_browser_residency_at(Instant::now(), connected);
+    }
+
+    pub(crate) fn tick_browser_residency_at(&mut self, now: Instant, connected: bool) {
+        let browser = rune::Tracked::untracked(&self.workspace_panes.browser);
+        let host = &browser.host;
+        if !connected || !host.engine_tab_hibernation() || host.tabs().is_empty() {
             return;
         }
-        let now = Instant::now();
+        let reviews_empty = browser.active_app_reviews.borrow().is_empty();
+        let stamp = reviews_empty.then(|| super::poll_fast::residency_wake_stamp(self, connected));
+        if let Some(s) = stamp {
+            if let Some((prev, wake)) = browser.visibility.cache.residency_wake.get()
+                && prev == s
+                && wake.is_none_or(|at| now < at)
+            {
+                return;
+            }
+        } else {
+            browser.visibility.cache.residency_wake.set(None);
+        }
+        let floor = now + Duration::from_secs(1);
+        let mut earliest: Option<Instant> = None;
         let mut to_hibernate = Vec::new();
         let mut to_freeze = Vec::new();
         for t in host.tabs() {
-            if let Some(since) = t.residency().inactive_since()
-                && now.saturating_duration_since(since) >= HIBERNATE_AFTER
-                && can_hibernate_tab(self, t.id, false)
-            {
-                to_hibernate.push(t.id);
-                continue;
+            if let Some(since) = t.residency().inactive_since() {
+                if now.saturating_duration_since(since) >= HIBERNATE_AFTER {
+                    if can_hibernate_tab(self, t.id, false) {
+                        to_hibernate.push(t.id);
+                        continue;
+                    }
+                } else if stamp.is_some() && to_hibernate.is_empty() && to_freeze.is_empty() {
+                    let at = (since + HIBERNATE_AFTER).max(floor);
+                    if earliest.is_none_or(|cur| at < cur) && can_hibernate_tab(self, t.id, false) {
+                        earliest = Some(at);
+                    }
+                }
             }
-            if let Some(since) = t.residency().hidden_since()
-                && now.saturating_duration_since(since) >= FREEZE_AFTER
-                && can_freeze_tab(self, t.id)
-            {
-                to_freeze.push(t.id);
+            if let Some(since) = t.residency().hidden_since() {
+                if now.saturating_duration_since(since) >= FREEZE_AFTER {
+                    if can_freeze_tab(self, t.id) {
+                        to_freeze.push(t.id);
+                    }
+                } else if stamp.is_some() && to_hibernate.is_empty() && to_freeze.is_empty() {
+                    let at = (since + FREEZE_AFTER).max(floor);
+                    if earliest.is_none_or(|cur| at < cur) && can_freeze_tab(self, t.id) {
+                        earliest = Some(at);
+                    }
+                }
             }
         }
         if to_hibernate.is_empty() && to_freeze.is_empty() {
+            // Seed the wake cache so `browser_residency_wake_at` later in the same poll hits O(1).
+            if let Some(s) = stamp {
+                browser.visibility.cache.residency_wake.set(Some((s, earliest)));
+            }
             return;
         }
+        browser.visibility.cache.residency_wake.set(None);
         for tab_id in to_hibernate {
             // Re-check right before hibernating so the last live tab of an open `RemoteServer`
             // context is preserved even if multiple tabs cross `HIBERNATE_AFTER` on the same tick.
@@ -362,27 +402,50 @@ impl App {
     /// or [`HIBERNATE_AFTER`]. Strictly gated on `has_live_sidecar() && engine_tab_hibernation()`
     /// and eligibility predicates so it never spins.
     pub fn browser_residency_wake(&self) -> Option<Instant> {
-        let host = &self.workspace_panes.browser.host;
-        if !host.has_live_sidecar() || !host.engine_tab_hibernation() {
+        let connected = rune::Tracked::untracked(&self.workspace_panes.browser)
+            .host
+            .has_live_sidecar();
+        self.browser_residency_wake_at(Instant::now(), connected)
+    }
+
+    pub(crate) fn browser_residency_wake_at(&self, now: Instant, connected: bool) -> Option<Instant> {
+        let browser = rune::Tracked::untracked(&self.workspace_panes.browser);
+        let host = &browser.host;
+        if !connected || !host.engine_tab_hibernation() || host.tabs().is_empty() {
             return None;
         }
-        let now = Instant::now();
+        let reviews_empty = browser.active_app_reviews.borrow().is_empty();
+        let stamp = reviews_empty.then(|| super::poll_fast::residency_wake_stamp(self, connected));
+        if let Some(s) = stamp {
+            if let Some((prev, wake)) = browser.visibility.cache.residency_wake.get()
+                && prev == s
+                && wake.is_none_or(|at| now < at)
+            {
+                return wake;
+            }
+        } else {
+            browser.visibility.cache.residency_wake.set(None);
+        }
+        let floor = now + Duration::from_secs(1);
         let mut earliest: Option<Instant> = None;
         for t in host.tabs() {
-            if let Some(since) = t.residency().hidden_since()
-                && can_freeze_tab(self, t.id)
-            {
+            if let Some(since) = t.residency().hidden_since() {
                 // `tick_browser_residency` already ran on this turn; if a due tab could not
                 // transition yet, back off 1 s instead of spinning at 40 Hz.
-                let at = (since + FREEZE_AFTER).max(now + Duration::from_secs(1));
-                earliest = Some(earliest.map_or(at, |cur| cur.min(at)));
+                let at = (since + FREEZE_AFTER).max(floor);
+                if earliest.is_none_or(|cur| at < cur) && can_freeze_tab(self, t.id) {
+                    earliest = Some(at);
+                }
             }
-            if let Some(since) = t.residency().inactive_since()
-                && can_hibernate_tab(self, t.id, false)
-            {
-                let at = (since + HIBERNATE_AFTER).max(now + Duration::from_secs(1));
-                earliest = Some(earliest.map_or(at, |cur| cur.min(at)));
+            if let Some(since) = t.residency().inactive_since() {
+                let at = (since + HIBERNATE_AFTER).max(floor);
+                if earliest.is_none_or(|cur| at < cur) && can_hibernate_tab(self, t.id, false) {
+                    earliest = Some(at);
+                }
             }
+        }
+        if let Some(s) = stamp {
+            browser.visibility.cache.residency_wake.set(Some((s, earliest)));
         }
         earliest
     }

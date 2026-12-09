@@ -5,7 +5,8 @@
 use browser_pane::prompts::DialogGate;
 use browser_pane::{DialogKind, PermissionDecision, PermissionKind};
 use opencode_i18n::t;
-use rune::{El, KeyEvent, Tx, col, el, icon, row, text};
+use opencode_ui::focus::FocusExt;
+use rune::{Anim, El, KeyEvent, Tx, col, el, icon, row, text};
 use rune_kit::{ButtonVariant, TextInput};
 use rune_theme_opencode::icons as ic;
 use session_view::palette::Elevate;
@@ -29,7 +30,7 @@ const NOTICE_TARGET: rune::TextStyle = rune::TextStyle::new(12.0, 440.0).lh(20.0
 pub fn view_bars(s: &App, p: &Pal, tab_id: u64) -> Vec<El> {
     let Some(tab) = s.workspace_panes.browser.host.tab(tab_id) else { return Vec::new() };
     let mut out = Vec::new();
-    let k = kit(p);
+    let k = &kit(p);
 
     if let Some(reason) = tab.prompts.blocked_guard_notice.as_ref()
         && (tab.prompts.agent_driven || matches!(reason, browser_pane::BlockedGuardReason::Passkey { .. }))
@@ -82,7 +83,7 @@ pub fn view_bars(s: &App, p: &Pal, tab_id: u64) -> Vec<El> {
                 .size(rune_kit::ButtonSize::Small)
                 // The import opens on the page's site, chosen already only in a tab of the person's;
                 // the notice stays until an import brings cookies (`panel.tsx:603-618`).
-                .on_press_tx(move |app: &mut App, tx: &mut Tx| {
+                .on_press(move |app: &mut App, tx: &mut Tx| {
                     let Some(tab) = app.workspace_panes.browser.host.tab(tab_id).filter(|t| t.prompts.blocked_guard_armed()) else {
                         return;
                     };
@@ -153,7 +154,7 @@ pub fn view_bars(s: &App, p: &Pal, tab_id: u64) -> Vec<El> {
                         .child(text(notice).font(UI_SMALL).color(p.text).grow(1.0).shrink().min_w(0.0).wrap())
                         .child(actions),
                 )
-                .child(el().w_full().h(1.0).fill(p.border_muted)),
+                .child(el().w_full().h(0.5).fill(p.border_muted)),
         );
     }
 
@@ -189,7 +190,7 @@ pub fn view_bars(s: &App, p: &Pal, tab_id: u64) -> Vec<El> {
             })
             .build(k)
             .key("browser-popup-open");
-        let close_btn = sized_dismiss_btn(p, "browser-popup-dismiss", t!("common.close"), 20.0, 4.0, move |app: &mut App| {
+        let close_btn = dismiss_icon_btn(p, "browser-popup-dismiss", t!("common.close"), move |app: &mut App| {
             app.workspace_panes.browser.host.dismiss_blocked_popup(tab_id);
         });
         let lines = col()
@@ -212,7 +213,7 @@ pub fn view_bars(s: &App, p: &Pal, tab_id: u64) -> Vec<El> {
                         .child(row().w_full().gap(12.0).center_y().child(lines).child(open_btn).child(close_btn))
                         .children(target),
                 )
-                .child(el().w_full().h(1.0).fill(p.border_muted)),
+                .child(el().w_full().h(0.5).fill(p.border_muted)),
         );
     }
 
@@ -279,8 +280,7 @@ pub fn view_bars(s: &App, p: &Pal, tab_id: u64) -> Vec<El> {
                 .child(perm_btn(k, t!("rune.browser.prompt.block"), ButtonVariant::Ghost, "browser-perm-block", tab_id, req_id, PermissionDecision::BlockOnce))
                 .child(perm_btn(k, t!("rune.browser.prompt.allowOnce"), ButtonVariant::Contrast, "browser-perm-allow-once", tab_id, req_id, PermissionDecision::AllowOnce));
         }
-        // Official's dismiss is `IconButton size="large"` (28 pt, `prompts.tsx:557-563`) and keeps nothing.
-        let close_btn = sized_dismiss_btn(p, "browser-perm-dismiss", t!("rune.browser.prompt.dismiss"), 28.0, 6.0, move |app: &mut App| {
+        let close_btn = dismiss_icon_btn(p, "browser-perm-dismiss", t!("rune.browser.prompt.dismiss"), move |app: &mut App| {
             app.workspace_panes.browser.host.answer_permission(tab_id, req_id, PermissionDecision::Dismiss);
         });
         actions = actions.child(close_btn);
@@ -304,7 +304,7 @@ pub fn view_bars(s: &App, p: &Pal, tab_id: u64) -> Vec<El> {
                         .child(msg_col)
                         .child(actions),
                 )
-                .child(el().w_full().h(1.0).fill(p.border_muted)),
+                .child(el().w_full().h(0.5).fill(p.border_muted)),
         );
     }
 
@@ -314,7 +314,7 @@ pub fn view_bars(s: &App, p: &Pal, tab_id: u64) -> Vec<El> {
 /// Centered in-pane modal (JS dialog or HTTP auth) rendered over the page surface.
 pub fn view_modal(s: &App, p: &Pal, tab_id: u64) -> Option<El> {
     let tab = s.workspace_panes.browser.host.tab(tab_id)?;
-    let k = kit(p);
+    let k = &kit(p);
     let ui = s.kernel.slots.get(&BROWSER_PROMPTS);
 
     if let DialogGate::Open { dialog, queue, repeat, .. } = &tab.prompts.dialog {
@@ -381,6 +381,8 @@ pub fn view_modal(s: &App, p: &Pal, tab_id: u64) -> Option<El> {
                 .key(PROMPT_STOP_KEY)
                 .role("checkbox")
                 .focusable(true)
+                .focus_default(p)
+                .radius(4.0)
                 .label_static(t!("rune.browser.prompt.stop"))
                 .gap(8.0)
                 .center_y()
@@ -395,7 +397,7 @@ pub fn view_modal(s: &App, p: &Pal, tab_id: u64) -> Option<El> {
                         .border(1.0, if checked { p.q.submit } else { p.border })
                         .fill(if checked { p.q.submit } else { p.bg_base })
                         .center()
-                        .children(checked.then(|| icon(&ic::CHECK, 10.0).color(p.q.submit_text))),
+                        .children(checked.then(|| icon(&ic::CHECK_SMALL, 12.0).color(p.q.submit_text))),
                 )
                 .child(text(t!("rune.browser.prompt.stop")).font(UI_SMALL).color(p.muted).wrap().grow(1.0).shrink().min_w(0.0));
             start = start.child(toggle);
@@ -579,35 +581,16 @@ fn dismiss_icon_btn(p: &Pal, key: &'static str, label: &'static str, on_press: i
         .role("button")
         .focusable(true)
         .label_static(label)
-        .w(24.0)
-        .h(24.0)
+        .help(label)
+        .size(24.0, 24.0)
         .radius(4.0)
         .center()
+        .focus_default(p)
         .hover(p.hover)
+        .press(p.pressed)
+        .hover_motion(Anim::INSTANT, Anim::INSTANT)
         .on_press(on_press)
-        .child(icon(&ic::CLOSE, 12.0).color(p.icon_muted))
-}
-
-/// Official's ghost-muted `IconButton` with its 16 pt `close` icon: `side` 20 (small) or 28 (large).
-fn sized_dismiss_btn(
-    p: &Pal,
-    key: &'static str,
-    label: &'static str,
-    side: f32,
-    radius: f32,
-    on_press: impl Fn(&mut App) + 'static,
-) -> El {
-    el().key(key)
-        .role("button")
-        .focusable(true)
-        .label_static(label)
-        .w(side)
-        .h(side)
-        .radius(radius)
-        .center()
-        .hover(p.hover)
-        .on_press(on_press)
-        .child(icon(&ic::CLOSE, 16.0).color(p.icon_muted))
+        .child(icon(&ic::XMARK_SMALL, 16.0).color(p.icon_muted))
 }
 
 /// The blocked pop-up's destination row: a web address's host whole, then the rest cut short
@@ -652,7 +635,6 @@ fn modal_frame(
         .padding(16.0)
         .radius(12.0)
         .fill(p.layer1)
-        .border(1.0, p.border)
         .elevate(p.overlay)
         .on_key(move |s: &mut App, ev: &KeyEvent, tx: &mut Tx| {
             handle_modal_key(s, tab_id, ev, tx, true)
@@ -665,7 +647,7 @@ fn modal_frame(
         .padding(16.0)
         .fill(p.scrim)
         // Swallow clicks on the dimmed page and keep keyboard focus inside the dialog (`prompts.tsx:174`).
-        .on_press_tx(move |_app: &mut App, tx: &mut Tx| {
+        .on_press(move |_app: &mut App, tx: &mut Tx| {
             if !super::is_modal_key(tx.focused()) {
                 tx.focus(refocus_key, false);
             }

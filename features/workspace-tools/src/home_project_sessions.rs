@@ -187,9 +187,9 @@ impl State {
                         if target.server == *server =>
                     {
                         if let Some(s) = sessions.iter_mut().find(|s| s.id == id)
-                            && s.title != title
+                            && &*s.title != title
                         {
-                            s.title = title.to_owned();
+                            s.title = Box::from(title);
                         }
                     }
                     _ => {}
@@ -282,6 +282,31 @@ impl ProjectSessions {
         }
     }
 
+    /// True when `leave_home` would change state or cancel an in-flight fetch.
+    pub fn needs_leave_home(&self) -> bool {
+        !matches!(self.state, State::Idle | State::Stale { .. })
+    }
+
+    /// Drains a completed background fetch without requiring `&mut self`.
+    pub fn take_ready(&self) -> Option<(Attempt, Option<Vec<SessionInfo>>)> {
+        self.fetch.take()
+    }
+
+    /// True when `Event::Synced` for `(target, can_fetch)` would change state or trigger an effect.
+    pub fn needs_sync(&self, target: Option<&Target>, can_fetch: bool) -> bool {
+        match (target, can_fetch) {
+            (None, _) => !matches!(self.state, State::Idle),
+            (Some(t), false) => !matches!(&self.state, State::Idle)
+                && !matches!(&self.state, State::Stale { target: cur, .. } if cur.scope == t.scope),
+            (Some(t), true) if t.directories.is_empty() => !matches!(self.state, State::Idle),
+            (Some(t), true) => !matches!(
+                &self.state,
+                State::Loading { .. } | State::Refreshing { .. } | State::Loaded { .. } | State::Failed { .. }
+                    if self.state.target() == Some(t)
+            ),
+        }
+    }
+
     /// Cancels in-flight work and marks cached sessions stale when leaving Home (`refetchOnMount`).
     pub fn leave_home(&mut self) {
         for effect in self.state.step(&mut self.seq, Event::LeftHome) {
@@ -301,9 +326,9 @@ impl ProjectSessions {
 
     /// Updates a cached session's title in place on `server`. Returns `true` if it changed.
     pub fn rename(&mut self, server: &ServerKey, id: &str, title: &str) -> bool {
-        let changed = self.session(id).is_some_and(|s| s.title != title);
+        let changed = self.session(id).is_some_and(|s| &*s.title != title);
         self.state.step(&mut self.seq, Event::Renamed { server, id, title });
-        changed && self.session(id).is_some_and(|s| s.title == title)
+        changed && self.session(id).is_some_and(|s| &*s.title == title)
     }
 
     /// Marks `server`'s cached project sessions stale and cancels any stale in-flight fetch so
@@ -319,8 +344,20 @@ impl ProjectSessions {
     /// Polls in-flight results and syncs the target to the currently selected Home project.
     /// Returns `true` when loaded sessions changed.
     pub fn poll(&mut self, target: Option<Target>, connected: bool, server: Option<Server>) -> bool {
+        let fetched = self.fetch.take();
+        self.poll_with(fetched, target, connected, server)
+    }
+
+    /// Variant of [`Self::poll`] taking a result already drained via [`Self::take_ready`].
+    pub fn poll_with(
+        &mut self,
+        fetched: Option<(Attempt, Option<Vec<SessionInfo>>)>,
+        target: Option<Target>,
+        connected: bool,
+        server: Option<Server>,
+    ) -> bool {
         let mut changed = false;
-        if let Some((attempt, sessions)) = self.fetch.take() {
+        if let Some((attempt, sessions)) = fetched {
             let before_len = self.current_len();
             self.state.step(&mut self.seq, Event::Resolved { attempt, sessions });
             let after_len = self.current_len();

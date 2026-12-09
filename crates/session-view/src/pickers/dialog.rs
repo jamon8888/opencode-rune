@@ -9,7 +9,7 @@
 //!   headers that stick for the whole list; 28 pt rows with the check before the name, and on
 //!   the lit row its effort, "Default ›", whose flyout ([`super::flyout`]) opens beside it.
 
-use opencode_kit::model::capitalize;
+use opencode_kit::model::{effort_label, is_default_effort};
 use rune::{El, Icon, Span, Spring, Transition, Tx, col, el, icon, rich, row, text};
 use rune_theme_opencode::icons as ic;
 
@@ -51,7 +51,7 @@ pub fn layer<S: PickerHost>(s: &S, p: &Pal) -> Vec<El> {
         .fill(p.scrim)
         .transition(Transition::none())
         .focusable(false)
-        .on_press_tx(|s: &mut S, tx: &mut Tx| {
+        .on_press(|s: &mut S, tx: &mut Tx| {
             tx.instant();
             s.close_picker(true);
         })
@@ -59,6 +59,7 @@ pub fn layer<S: PickerHost>(s: &S, p: &Pal) -> Vec<El> {
         // closes it and the composer takes the keys back. The modal is the scrim rather than the
         // dialog, as Desktop's overlay holds both, so the pointer over the scrim still reaches the
         // flyout's watch (`hover::watch`) and the flyout drawn after it.
+        .escape_band(rune::EscapeBand::MODAL)
         .modal_tx(true, |s: &mut S, tx: &mut Tx| {
             tx.instant();
             if s.pickers().header_menu.is_open() {
@@ -71,7 +72,6 @@ pub fn layer<S: PickerHost>(s: &S, p: &Pal) -> Vec<El> {
         .child(col().key("picker-model-box").w_full().max_w(SIZE.width(f32::INFINITY)).h(SIZE.height(f32::INFINITY)).shrink().min_h(0.0).child(dialog(s, p)));
     let mut out = vec![hover::watch::<S>(scrim)];
     out.extend(flyout::view(s, p));
-    out.extend(workspace::header_menu_layer(s, p));
     out
 }
 
@@ -96,15 +96,21 @@ fn dialog<S: PickerHost>(s: &S, p: &Pal) -> El {
         .radius(LIST.radius())
         .fill(p.bg_base)
         .elevate(p.overlay)
-        .clip_soft(0.0)
         .transition(Transition::none())
         .motion(Spring::NONE)
         .instant_changes()
         // Presses on its own space stay in it, off the scrim.
         .on_press(|_: &mut S| {})
         .on_key(|s: &mut S, ev, tx| workspace::header_menu_key(s, ev, tx))
-        .child(pop::search_row(p, "picker-search-row", field, trailing))
-        .child(list(s, p))
+        .child(
+            col()
+                .w_full()
+                .shrink()
+                .min_h(0.0)
+                .clip_rounded(LIST.radius())
+                .child(pop::search_row(p, "picker-search-row", field, trailing))
+                .child(list(s, p)),
+        )
 }
 
 /// The results under its search, as tall as their rows up to the dialog's height.
@@ -126,8 +132,6 @@ fn list<S: PickerHost>(s: &S, p: &Pal) -> El {
                 let first_row_key = Some(format!("option-{}", item.key));
                 let h = workspace::lead_header_height(item);
                 list.custom_header(p, key, workspace::lead_header(s, p, info, item, first_row_key), h);
-            } else if let Some(ws) = item.workspace_badge.as_deref() {
-                list.custom_header(p, key, workspace::badged_header(p, heading, ws), pop::HEADER_H);
             } else {
                 list.header(p, key, heading);
             }
@@ -164,11 +168,11 @@ fn model_row<S: PickerHost>(s: &S, p: &Pal, item: &Item, lit: bool, selected: bo
         .children(show_free_badge.then(|| pop::badge(p, opencode_i18n::t!("model.tag.free"))))
         .children(item.latest.then(|| pop::badge(p, opencode_i18n::t!("model.tag.latest"))));
     let budget = s.model_budget(&key);
-    let effort_label = lit.then(|| {
-        let effort = s.model_effort(&key).unwrap_or_default();
-        if effort.is_empty() { opencode_i18n::t!("common.default").to_owned() } else { capitalize(&effort) }
+    let effort = lit.then(|| {
+        let raw = s.model_effort(&key).unwrap_or_default();
+        if is_default_effort(&raw) { opencode_i18n::t!("common.default").to_owned() } else { effort_label(&raw) }
     });
-    let variant = effort_label.as_ref().map(|label| {
+    let variant = effort.as_ref().map(|label| {
         row().key("variant").shrink().min_w(0.0).max_w(VARIANT_W).center_y()
             .child(text(label.clone()).font(UI).color(p.muted).shrink().truncate())
             .child(icon(&ic::CHEVRON_RIGHT, pop::SLOT).mirror_in_rtl().color(p.icon_muted).offset(0.0, 0.5))
@@ -188,7 +192,7 @@ fn model_row<S: PickerHost>(s: &S, p: &Pal, item: &Item, lit: bool, selected: bo
     if item.latest {
         desc_parts.push(opencode_i18n::t!("model.tag.latest"));
     }
-    if let Some(label) = effort_label.as_deref() {
+    if let Some(label) = effort.as_deref() {
         desc_parts.push(label);
     }
     if let Some((label, _)) = budget.as_ref() {
@@ -207,7 +211,7 @@ fn model_row<S: PickerHost>(s: &S, p: &Pal, item: &Item, lit: bool, selected: bo
         .gap(LIST.gap)
         .center_y()
         .radius(LIST.row_radius)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| s.choose_picker_tx(&pick, tx))
+        .on_press(move |s: &mut S, tx: &mut Tx| s.choose_picker_tx(&pick, tx))
         .child(row().key("check").size(pop::SLOT, pop::SLOT).center().children(selected.then(|| icon(&ic::CHECK, pop::SLOT).color(p.icon))))
         .child(words)
         .children((!lit).then_some(budget.as_ref()).flatten().map(|(label, reached)|

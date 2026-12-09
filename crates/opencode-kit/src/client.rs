@@ -9,10 +9,10 @@
 use std::net::{SocketAddr, TcpStream};
 use std::time::Duration;
 
-use rune::time::Instant;
+use rune_core::time::Instant;
 
 #[cfg(target_arch = "wasm32")]
-use rune::Waker;
+use rune_core::Waker;
 use serde_json::Value;
 
 use crate::model::{self, Delivery, Pending, SessionInfo};
@@ -25,6 +25,7 @@ pub(crate) mod http;
 mod hub;
 mod ids;
 mod jobs;
+mod machine_files;
 pub mod mcp;
 mod media;
 mod mentions;
@@ -32,6 +33,8 @@ mod mentions;
 pub use media::TempMediaFile;
 mod output_head;
 mod plugins;
+#[cfg(not(target_arch = "wasm32"))]
+mod polled;
 #[cfg(not(target_arch = "wasm32"))]
 mod preview;
 #[cfg(not(target_arch = "wasm32"))]
@@ -53,6 +56,7 @@ pub use downloads::{export_filename, save_download, set_download_dir};
 pub use hub::{EventHub, HUB_AT, connect_workers, heard_at};
 pub use ids::{message_id, session_id};
 pub use jobs::{JobEndpoint, is_job_endpoint_unsupported};
+pub use machine_files::{MachineFileTicket, machine_file_route};
 pub use plugins::{PluginEndpoint, is_plugin_endpoint_unsupported};
 #[cfg(not(target_arch = "wasm32"))]
 pub use reach::reach_back;
@@ -139,6 +143,18 @@ pub(crate) enum Expect<'a> {
     Command,
 }
 
+/// How long a prompt's admission may take before its reply counts as lost. A plain prompt gets
+/// 15 s. Inline images ride in the body as `data:` URLs, and the server decodes and resizes each
+/// one before it answers, so a body of several MB gets a second more for every 256 KiB: enough
+/// for a slow link to a remote server and a slow machine's resizing. A fixed 15 s cut such a
+/// prompt off every time, the server dropped the half-admitted request, and the outbox sent
+/// the whole body again, forever.
+pub(crate) fn admission_timeout(body_bytes: usize) -> Duration {
+    const BASE: Duration = Duration::from_secs(15);
+    const BYTES_PER_SECOND: u64 = 256 << 10;
+    BASE + Duration::from_secs(body_bytes as u64 / BYTES_PER_SECOND)
+}
+
 /// A prompt's request, made before it's sent ([`Server::prepare`]).
 pub enum Prepared {
     Prompt(Vec<u8>),
@@ -147,6 +163,8 @@ pub enum Prepared {
 
 #[derive(Clone)]
 pub struct Server {
+    /// Server origin URL without trailing slash; expected immutable after construction (mutating
+    /// it bypasses the shared cached agent in [`Server::agent`]).
     pub base: String,
     pub(crate) auth: Option<String>,
     pub(crate) media_refs: bool,
@@ -154,8 +172,10 @@ pub struct Server {
     /// tunnel), as Desktop treats a contributed server.
     pub(crate) remote_files: bool,
     /// Every request's connections, kept alive between them ([`http::agent_for`]), made on the
-    /// first request ([`Server::agent`]).
-    pub(crate) agent: std::sync::OnceLock<ureq::Agent>,
+    /// first request ([`Server::agent`]) and shared across clones with the same `base` and `auth`.
+    /// Records the `base` it was initialized for so mutating `pub base` never reuses a mismatched
+    /// agent (e.g. plain-`http://` or loopback proxy bypass).
+    pub(crate) agent: std::sync::Arc<std::sync::OnceLock<(String, ureq::Agent)>>,
 }
 
 impl std::fmt::Debug for Server {
@@ -192,18 +212,22 @@ impl Server {
             .map(|p| p.trim().to_owned())
             .filter(|p| !p.is_empty())
             .map(|p| format!("Basic {}", base64(format!("opencode:{p}").as_bytes())));
-        Server { agent: std::sync::OnceLock::new(), base: clean, auth, media_refs: false, remote_files: false }
+        Server { agent: std::sync::Arc::new(std::sync::OnceLock::new()), base: clean, auth, media_refs: false, remote_files: false }
     }
 
     /// `base` with no password (not even the environment's), for a caller that brings its own.
     pub fn anonymous(base: &str) -> Server {
         let clean = base.trim_end_matches('/').to_owned();
-        Server { agent: std::sync::OnceLock::new(), base: clean, auth: None, media_refs: false, remote_files: false }
+        Server { agent: std::sync::Arc::new(std::sync::OnceLock::new()), base: clean, auth: None, media_refs: false, remote_files: false }
     }
 
     /// Uses `password` (a token from a connect link, say) in place of the one `new` found.
     pub fn with_password(mut self, password: &str) -> Server {
-        self.auth = Some(format!("Basic {}", base64(format!("opencode:{}", password.trim()).as_bytes())));
+        let next = Some(format!("Basic {}", base64(format!("opencode:{}", password.trim()).as_bytes())));
+        if self.auth != next {
+            self.auth = next;
+            self.agent = std::sync::Arc::new(std::sync::OnceLock::new());
+        }
         self
     }
 
@@ -277,7 +301,7 @@ impl Server {
         let mut wait = Duration::from_millis(250);
         for _ in 0..5 {
             match f() {
-                Err(e) if e.status() == Some(503) => rune::task::sleep(wait),
+                Err(e) if e.status() == Some(503) => rune_core::task::sleep(wait),
                 done => return done,
             }
             wait *= 2;
@@ -352,10 +376,10 @@ impl Server {
     /// answer that proves OpenCode took it: OpenCode's JSON (`http::Answer::json`) of the shape
     /// `expect` names. Anything else is an error, so the prompt's outbox row stays.
     pub(crate) fn write_bytes(&self, path: &str, body: Vec<u8>, expect: Expect) -> Result<Value, WireError> {
-        rune::marks::mark("net.sending");
+        rune_core::marks::mark("net.sending");
         // `POST /api/session/:id/command` runs until completion (`packages/app/src/composer/submit.ts`);
-        // only prompt admission carries the 15 s cap.
-        let timeout = matches!(expect, Expect::Prompt(_)).then_some(Duration::from_secs(15));
+        // only prompt admission carries a cap.
+        let timeout = matches!(expect, Expect::Prompt(_)).then(|| admission_timeout(body.len()));
         let answer = self.exchange("POST", path, Some(&body), timeout, &[])?;
         let status = answer.status;
         let (v, _, _) = answer.json("POST", path)?;
@@ -395,12 +419,12 @@ impl Server {
     /// What [`Server::send`] posts, made before anything is sent: a command's body, or the
     /// prompt's with the files its comments mention (reads only, no change on the server).
     pub fn prepare(&self, session: &str, prompt: &Prompt) -> Prepared {
-        rune::marks::mark("net.prompt");
+        rune_core::marks::mark("net.prompt");
         let request = match prompt.command {
             Some(_) => Prepared::Command(prompt.command_body().to_string().into_bytes()),
             None => Prepared::Prompt(self.with_mentions(None, session, prompt).body_bytes()),
         };
-        rune::marks::mark("net.body");
+        rune_core::marks::mark("net.body");
         request
     }
 
@@ -416,7 +440,7 @@ impl Server {
             Prepared::Command(body) => self.write_bytes(&format!("/api/session/{session}/command"), body, Expect::Command).map(|_| None),
             Prepared::Prompt(body) => {
                 let v = self.write_bytes(&format!("/api/session/{session}/prompt"), body, Expect::Prompt(prompt.id.as_deref()))?;
-                rune::marks::mark("net.answered");
+                rune_core::marks::mark("net.answered");
                 Ok(v["data"]["id"].as_str().map(str::to_owned))
             }
         }

@@ -137,9 +137,13 @@ fn pick(host: &mut dyn ConnectHost, id: &str, tx: &mut Tx) {
     crate::connect_event(host, Event::Selected { provider: id.to_owned(), from_picker: true, accounts }, tx);
 }
 
-fn close_on_backdrop(host: &mut dyn ConnectHost, authorizing: bool) {
+fn close_on_backdrop(host: &mut dyn ConnectHost, authorizing: bool, tx: &mut Tx) {
+    if crate::steps::accounts::close_menu(host, tx.by_keys(), tx) {
+        return;
+    }
     if !authorizing {
-        crate::close(host, &mut Tx::default());
+        crate::close(host, tx);
+        tx.animated();
     }
 }
 
@@ -209,17 +213,14 @@ pub fn dialog<H: ConnectHost + 'static>(s: &H, p: &Pal, win: [f32; 2]) -> Vec<El
         let id = open.dialog.provider.as_ref().map(|pr| pr.id.clone()).unwrap_or_default();
         let pname = step_name(s, &id);
         let body = crate::steps::models::view(s, open, p, &id, &pname, remote_label(s, p, &id));
-        ui::overlay(p, col())
+        opencode_ui::widgets::dialog_card(p, opencode_ui::widgets::DialogKind::List)
             .key("connect-dialog")
             .role("dialog")
             .label(label)
-            .radius(12.0)
-            .fill(p.bg_base)
             .clip_soft(0.0)
-            .transition(Transition::none())
             .motion(Spring::NONE)
             .child(body)
-            .modal(true, move |s: &mut H| close_on_backdrop(s, authorizing))
+            .modal_tx(true, move |s: &mut H, tx| close_on_backdrop(s, authorizing, tx))
     } else {
         let head = header(s, open, p, frame);
         let content = match frame {
@@ -228,7 +229,7 @@ pub fn dialog<H: ConnectHost + 'static>(s: &H, p: &Pal, win: [f32; 2]) -> Vec<El
         };
         build_dialog_surface(p, label, head, content)
             // A stray press beside it mustn't drop a sign-in the user is finishing in the browser.
-            .modal(true, move |s: &mut H| close_on_backdrop(s, authorizing))
+            .modal_tx(true, move |s: &mut H, tx| close_on_backdrop(s, authorizing, tx))
     };
     // `<Dialog size="large" fit>` (`providers/connect/dialog.tsx`, `#64882`): every step fits its
     // content within the large height, and the top edge stays put.
@@ -236,14 +237,11 @@ pub fn dialog<H: ConnectHost + 'static>(s: &H, p: &Pal, win: [f32; 2]) -> Vec<El
 }
 
 fn build_dialog_surface(p: &Pal, label: String, head: El, content: El) -> El {
-    ui::overlay(p, col())
+    opencode_ui::widgets::dialog_card(p, opencode_ui::widgets::DialogKind::List)
         .key("connect-dialog")
         .role("dialog")
         .label(label)
-        .radius(12.0)
-        .fill(p.bg_base)
         .clip_soft(0.0)
-        .transition(Transition::none())
         .motion(Spring::NONE)
         .child(head)
         .child(content)
@@ -264,7 +262,7 @@ fn build_focus_host(label: String, body: El) -> El {
 }
 
 fn close_button<H: ConnectHost + 'static>(p: &Pal) -> El {
-    close_button_shell(p).on_press_tx(|s: &mut H, tx: &mut Tx| crate::close(s, tx))
+    close_button_shell(p).on_press(|s: &mut H, tx: &mut Tx| { crate::close(s, tx); tx.animated(); })
 }
 
 fn close_button_shell(p: &Pal) -> El {
@@ -283,7 +281,7 @@ fn crumb<H: ConnectHost + 'static>(content: El, key: &'static str, name: String,
     let el = content.key(key);
     match target {
         None => el,
-        Some(target) => el.role("button").label(name).on_press_tx(move |s: &mut H, tx: &mut Tx| navigate(s, target, tx)),
+        Some(target) => el.role("button").label(name).on_press(move |s: &mut H, tx: &mut Tx| navigate(s, target, tx)),
     }
 }
 
@@ -373,10 +371,10 @@ fn picker<H: ConnectHost + 'static>(s: &H, open: &Open, p: &Pal) -> El {
         .width(None)
         .height(32.0)
         .plain()
-        .on_edit(|s: &mut H| s.connect_mut().search_mut())
+        .on_edit_opt(|s: &mut H| s.connect_mut().search_mut())
         .on_change(|s: &mut H, tx: &mut Tx| clear_active(s, tx))
         .on_key(|s: &mut H, ev, tx| crate::key(s, ev, tx))
-        .build(kit(p))
+        .build(&kit(p))
         .key("connect-search");
     let groups = groups(s);
     let sections: Vec<El> = groups
@@ -436,7 +434,7 @@ fn provider_row<H: ConnectHost + 'static>(p: &Pal, r: &Row, active: bool) -> El 
     }
     let (id, hover_id) = (r.id.clone(), r.id.clone());
     base.on_hover_change(move |s: &mut H, inside, tx: &mut Tx| set_active_on_hover(s, &hover_id, inside, tx))
-        .on_press_tx(move |s: &mut H, tx: &mut Tx| pick(s, &id, tx))
+        .on_press(move |s: &mut H, tx: &mut Tx| pick(s, &id, tx))
 }
 
 fn build_provider_row_shell(p: &Pal, r: &Row, active: bool) -> El {

@@ -94,6 +94,10 @@ impl SendFailedHost for App {
         *self.route == Route::here(session.to_owned())
     }
 
+    fn is_session_starting(&self, session: &str) -> bool {
+        self.queue.starts.has(session)
+    }
+
     fn composer(&self) -> &TextEdit {
         &self.composer
     }
@@ -155,7 +159,7 @@ impl SendFailedHost for App {
     fn restore_inactive_draft(&mut self, session: &str, entry: Entry, files: Vec<Attachment>, paths: Vec<PathAttachment>, quotes: Vec<PromptComment>) {
         if self.capture_draft(session).is_empty() {
             let caret = entry.text.len();
-            self.apply_draft(session, crate::rewind::SavedDraft { entry, caret, files, paths, quotes });
+            self.apply_draft(session, crate::rewind::SavedDraft { entry, caret, files, paths, context: Vec::new(), quotes });
         }
     }
 
@@ -165,6 +169,10 @@ impl SendFailedHost for App {
 
     fn on_send_result(&mut self, id: &str, result: SendResult) {
         crate::quote::send_result(self, id, result);
+    }
+
+    fn is_session_busy(&self, session: &str) -> bool {
+        self.busy(session)
     }
 
     fn is_queue_busy(&self, session: &str) -> bool {
@@ -198,7 +206,11 @@ impl App {
     }
 
     pub(crate) fn poll_sends(&mut self) -> bool {
-        poll_sends(self)
+        let changed = poll_sends(self);
+        if changed {
+            crate::windows::peer::touch(self);
+        }
+        changed
     }
 
     pub fn judge_sends_by_page(&mut self, session: &str, messages: &[Message]) -> bool {
@@ -238,7 +250,11 @@ impl App {
     }
 
     pub(crate) fn tick_outbox(&mut self, tx: &mut Tx) -> bool {
-        tick_outbox(self, tx)
+        let changed = tick_outbox(self, tx);
+        if changed {
+            crate::windows::peer::touch(self);
+        }
+        changed
     }
 
     pub(crate) fn pump_outbox(&mut self) -> bool {

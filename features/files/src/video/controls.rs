@@ -34,16 +34,16 @@ const TIME: TextStyle = TextStyle::new(14.0, 400.0)
 fn failed_stage<H: FilesHost + 'static>(s: &H, p: &Pal, session_id: &str, path: &str) -> El {
     let outside = crate::data::is_outside(path);
     let can_browser = !outside && super::is_open_web_video(path) && s.can_preview_in_browser(session_id);
-    let can_reveal = !crate::data::is_virtual_skill(path)
+    let can_reveal = !crate::data::is_virtual(path)
         && if outside { s.can_reveal_outside() } else { s.can_open_in() };
     let mut actions = Vec::new();
     if can_browser {
         let (sid, at) = (session_id.to_owned(), path.to_owned());
         actions.push(
             ui_button(opencode_i18n::t!("plugin.file.view.openInBrowser"), ButtonVariant::Neutral)
-                .build(kit(p))
+                .build(&kit(p))
                 .key("artifact-video-open-browser")
-                .on_press_tx(move |h: &mut H, tx: &mut Tx| {
+                .on_press(move |h: &mut H, tx: &mut Tx| {
                     tx.instant();
                     h.open_workspace_preview(&sid, &at, tx);
                 }),
@@ -55,9 +55,9 @@ fn failed_stage<H: FilesHost + 'static>(s: &H, p: &Pal, session_id: &str, path: 
         let variant = if actions.is_empty() { ButtonVariant::Neutral } else { ButtonVariant::Ghost };
         actions.push(
             ui_button(label, variant)
-                .build(kit(p))
+                .build(&kit(p))
                 .key("artifact-video-reveal")
-                .on_press_tx(move |h: &mut H, tx: &mut Tx| {
+                .on_press(move |h: &mut H, tx: &mut Tx| {
                     tx.instant();
                     if opencode_kit::path::is_absolute(&at) {
                         crate::links::reveal_outside_file(h, &at);
@@ -133,7 +133,7 @@ pub fn stage<H: FilesHost + 'static>(s: &H, p: &Pal, session_id: &str, path: &st
             color: p.text.alpha(0.25),
             ..Shadow::default()
         })
-        .on_press_tx(move |s: &mut H, tx: &mut Tx| on_stage_press(s, &press_sid, &press_path, tx))
+        .on_press(move |s: &mut H, tx: &mut Tx| on_stage_press(s, &press_sid, &press_path, tx))
         .video(&v.player, SurfaceFit::Fit)
         .children((!loading).then(|| controls::<H>(session_id, path, v, box_w, box_h, shown)));
     let mut expand = expand_button(p, shown).absolute(box_w - 96.0, box_h - 72.0);
@@ -173,7 +173,7 @@ pub fn stage<H: FilesHost + 'static>(s: &H, p: &Pal, session_id: &str, path: &st
             el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
                 .center()
                 .inert()
-                .child(rune_kit::Loader::new().size(16.0).build(kit(p)))
+                .child(rune_kit::Loader::new().size(16.0).build(&kit(p)))
         }))
 }
 
@@ -195,6 +195,7 @@ fn controls<H: FilesHost + 'static>(sid: &str, path: &str, v: &FileVideo, w: f32
         .linear_gradient(std::f32::consts::PI, SCRIM_STOPS.map(|(at, a)| (at, Color::BLACK.alpha(a))));
     let buttons = row()
         .key("media-buttons")
+        .instant_changes()
         .pin(Some(0.0), None, Some(0.0), Some(TIMELINE))
         .h(BUTTON)
         .center_y()
@@ -305,7 +306,7 @@ fn button<H: FilesHost + 'static>(
 ) -> El {
     let (sid, path) = (sid.to_owned(), path.to_owned());
     button_shell(key, glyph, label)
-        .on_press_tx(move |s: &mut H, tx: &mut Tx| on_button_press(s, &sid, &path, press, tx))
+        .on_press(move |s: &mut H, tx: &mut Tx| on_button_press(s, &sid, &path, press, tx))
 }
 
 /// A control Chromium disables (`:disabled`): its glyph at 40 % opacity, no hover disc, no press.
@@ -322,6 +323,7 @@ fn disabled_button(key: &'static str, glyph: &'static Icon, label: &'static str)
 
 fn timeline_shell(track: f32, played: f32, scrubbing: bool) -> El {
     el().key("media-timeline")
+        .instant_changes()
         .pin(Some(0.0), None, Some(0.0), Some(0.0))
         .h(TIMELINE)
         .role("slider")

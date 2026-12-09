@@ -19,6 +19,8 @@
 //! - [`set_locale`] switches every later lookup; [`detect`] picks the locale for the system's
 //!   languages, as Desktop does when no language is chosen.
 
+#![forbid(unsafe_code)]
+
 include!(concat!(env!("OUT_DIR"), "/i18n.rs"));
 
 #[cfg(bundle_assets)]
@@ -130,7 +132,7 @@ pub fn set_locale(id: &str) -> bool {
         return false;
     }
     #[cfg(bundle_assets)]
-    if !bundle::load(index, id) {
+    if !bundle::load(index) {
         return false;
     }
     I18N.set_locale(index)

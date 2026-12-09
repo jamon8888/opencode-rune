@@ -38,7 +38,7 @@ fn gather(s: &App, show_subagents: bool) -> (Vec<Row>, Vec<Item<'_>>) {
     let mut rows = vec![];
     let mut items = vec![];
     for (order, t) in s.tabs.iter().enumerate() {
-        if !s.tab_visible(t) {
+        if !s.tab_in_strip(t) {
             continue;
         }
         let uid = t.uid();
@@ -72,12 +72,17 @@ fn gather(s: &App, show_subagents: bool) -> (Vec<Row>, Vec<Item<'_>>) {
             continue;
         }
         let project = s.project_for_session(info);
+        let active = !s.settings_open() && *s.route == Route::here(info.id.to_string());
+        // A closed project's recent sessions stay out of the list until used again (`opencode#69108`).
+        if project.is_some_and(|p| s.is_project_closed(&p.id)) && !active {
+            continue;
+        }
         rows.push(Row {
             key,
             server: here.as_str().to_owned(),
             project: project.map(|p| p.id.clone()),
             open: false,
-            active: !s.settings_open() && *s.route == Route::here(info.id.clone()),
+            active,
             parent: info.parent.as_deref().map(|p| super::state::key(here.as_str(), p)),
             status: m::status_of(s.tab_status(&info.id)),
             updated: s.recent_page.active_ms(info),
@@ -244,7 +249,7 @@ pub(crate) fn customized(s: &App, p: &Pal) -> El {
     let listed: Vec<usize> = groups.iter().flat_map(|g| g.children.iter().flatten().chain(std::iter::once(g))).flat_map(|g| g.rows.iter().copied()).collect();
     let by_key: HashMap<&str, usize> = listed.iter().map(|&i| (rows[i].key.as_str(), i)).collect();
     let group_of: HashMap<usize, &Group> = groups.iter().flat_map(|g| g.children.iter().flatten().chain(std::iter::once(g))).flat_map(|g| g.rows.iter().map(move |&i| (i, g))).collect();
-    let ctx = Ctx { s, p, rows: &rows, items: &items, by_key: &by_key, group_of: &group_of };
+    let ctx = Ctx { s, p, rows: &rows, items: &items, by_key: &by_key, group_of: &group_of, visible_servers: servers.len() };
 
     let mut list = col().key("customize-sections").w_full().pt(4.0).child(ctx.sections(&plans(&rows, &items, &groups)));
     let filtered = st.filters.count() > 0;
@@ -261,7 +266,7 @@ pub(crate) fn customized(s: &App, p: &Pal) -> El {
     }
     let server_opts: Vec<(String, String)> = servers.iter().map(|e| (e.key().as_str().to_owned(), crate::servers::registry::label(&e.conn))).collect();
     let here = crate::servers::runtime::active(s).clone();
-    let unread: Vec<String> = listed.iter().filter_map(|&i| items[i].session.filter(|ses| items[i].server == here && (ses.unread() || crate::session_menu::unread::manual(s, &here, &ses.id))).map(|ses| ses.id.clone())).collect();
+    let unread: Vec<String> = listed.iter().filter_map(|&i| items[i].session.filter(|ses| items[i].server == here && (ses.unread() || crate::session_menu::unread::manual(s, &here, &ses.id))).map(|ses| ses.id.to_string())).collect();
 
     let header = header(s, p, server_opts, projects, unread);
     let viewport = col().grow(1.0).shrink().min_h(0.0);
@@ -276,7 +281,7 @@ fn header(s: &App, p: &Pal, servers: Vec<(String, String)>, projects: Vec<(Strin
         let o = super::menu::Options { servers: servers.clone(), projects: projects.clone(), can_mark_read: !unread.is_empty(), unread: unread.clone() };
         super::menu::open(s, o, tx)
     });
-    let new = super::super::home::projects::icon_button(p, "customize-new", t!("command.session.new"), &ic::PLUS, false).on_press_tx(|s: &mut App, tx: &mut Tx| s.new_session(tx));
+    let new = super::super::home::projects::icon_button(p, "customize-new", t!("command.session.new"), &ic::PLUS, false).on_press(|s: &mut App, tx: &mut Tx| s.new_session(tx));
     row()
         .key("customize-header")
         .w_full()
@@ -300,7 +305,7 @@ fn no_match(p: &Pal) -> El {
         .gap(4.0)
         .child(text(t!("sidebar.view.noMatch")).font(UI_SMALL).color(p.faint).shrink())
         .child(
-            row().key("reset").role("button").label(t!("sidebar.view.resetFilters")).focus_inset(p).hover_group().on_press_tx(|s: &mut App, tx: &mut Tx| {
+            row().key("reset").role("button").label(t!("sidebar.view.resetFilters")).focus_inset(p).hover_group().on_press(|s: &mut App, tx: &mut Tx| {
                 tx.instant();
                 s.project_state.customize.filters = Default::default();
             }).child(text(t!("sidebar.view.resetFilters")).font(UI_SMALL).color(p.faint).group_color(p.text)),
@@ -314,6 +319,7 @@ struct Ctx<'a, 'g> {
     items: &'a [Item<'a>],
     by_key: &'a HashMap<&'a str, usize>,
     group_of: &'a HashMap<usize, &'g Group>,
+    visible_servers: usize,
 }
 
 impl Ctx<'_, '_> {
@@ -331,6 +337,7 @@ impl Ctx<'_, '_> {
         let mut parts: Vec<(String, usize, El, f32)> = vec![];
         let mut indices: Vec<usize> = vec![];
         let mut bare: Vec<bool> = vec![];
+        let mut labels: Vec<Option<String>> = vec![];
         for (n, plan) in plans.iter().enumerate() {
             if let Some((g, section)) = plan.header {
                 // A leaf group's 28 pt row, or a section's 24 pt title 8 under what is above it.
@@ -338,6 +345,7 @@ impl Ctx<'_, '_> {
                 parts.push((format!("head-{}", plan.key), indices.len(), self.header(g, section, n == 0), h));
             }
             bare.extend(plan.tabs.iter().map(|_| plan.hide_avatars));
+            labels.extend(plan.tabs.iter().map(|&tab_idx| self.tab_label(tab_idx)));
             indices.extend(&plan.tabs);
             let (rows, h) = self.after(plan);
             if !rows.is_empty() {
@@ -351,7 +359,7 @@ impl Ctx<'_, '_> {
         let room: f32 = parts.iter().map(|(.., h)| h + 3.0).sum();
         let h = rune::memo::layout_with("cz-tabs-list", |r| r[3]).unwrap_or(indices.len() as f32 * 31.0 + room + 16.0);
         let breaks = parts.into_iter().map(|(key, at, row, h)| TabBreak::new(key, at, row, h)).collect();
-        col().key("cz-tabs-box").w_full().h(h).child(crate::view::tab_strip::grouped_strip(self.s, self.p, "cz-tabs", &indices, Sections { breaks, bare }))
+        col().key("cz-tabs-box").w_full().h(h).child(crate::view::tab_strip::grouped_strip(self.s, self.p, "cz-tabs", &indices, Sections { breaks, bare, labels }))
     }
 
     /// What stands after a section's tabs: the sessions under its open tabs (their subagents),
@@ -381,12 +389,14 @@ impl Ctx<'_, '_> {
             (_, Some(proj)) => (proj.name.clone(), Lead::Project(proj)),
             _ => (t!("sidebar.view.other").to_owned(), Lead::Other),
         };
-        // A group's server, or the first of its rows' servers, takes its new sessions.
-        let new_session = project.map(|proj| {
+        // A group's server, or the first of its rows' servers, takes its new sessions and actions.
+        let owner_server = project.map(|_| {
             let server = g.server.clone().or_else(|| g.rows.first().map(|&i| self.rows[i].server.clone())).unwrap_or_else(|| crate::servers::runtime::active(s).as_str().to_owned());
-            (proj.directory.clone(), opencode_kit::servers::ServerKey::new(&server))
+            opencode_kit::servers::ServerKey::new(&server)
         });
-        group_header(s, self.p, &g.key, label, lead, section, first, g.collapsed, g.open, new_session)
+        let new_session = project.zip(owner_server.clone()).map(|(proj, srv)| (proj.directory.clone(), srv));
+        let project_menu = project.zip(owner_server).map(|(proj, srv)| (proj.id.clone(), srv));
+        group_header(s, self.p, &g.key, label, lead, section, first, g.collapsed, g.open, new_session, project_menu)
     }
 
     /// The sessions under each open tab in the section: its subagents (`tabFooter`), after them.
@@ -404,12 +414,33 @@ impl Ctx<'_, '_> {
         let out: Vec<El> = indices.into_iter().filter_map(|i| self.session(i, false)).collect();
         let key = g.key.clone();
         let more = has_more.then(|| {
-            ghost_button(self.p, &format!("cz-more-{}", g.key), t!("sidebar.organize.showMore"), true).on_press_tx(move |s: &mut App, tx: &mut Tx| {
+            ghost_button(self.p, &format!("cz-more-{}", g.key), t!("sidebar.organize.showMore"), true).on_press(move |s: &mut App, tx: &mut Tx| {
                 tx.instant();
                 s.project_state.customize.limits.insert(key.clone(), limit + step);
             })
         });
         (out, more)
+    }
+
+    /// Server tag for row `i` where several servers mix: in one ungrouped list, or a project
+    /// spanning servers (`showLabel`, `packages/app/src/shell/titlebar/sidebar-customized.tsx:568-579`).
+    fn row_label(&self, i: usize) -> Option<String> {
+        let st = &self.s.project_state.customize;
+        if !st.show.server_labels || self.visible_servers < 2 {
+            return None;
+        }
+        let group = self.group_of.get(&i).copied();
+        if group.is_some_and(|g| g.kind != Kind::All && !g.spans_servers) {
+            return None;
+        }
+        crate::servers::registry::tag_of(self.s, &self.items[i].server)
+    }
+
+    /// Trailing server label for an open tab row (`tabLabel`,
+    /// `packages/app/src/shell/titlebar/sidebar-customized.tsx:954-965`).
+    fn tab_label(&self, tab_idx: usize) -> Option<String> {
+        let row_idx = self.items.iter().position(|it| it.tab == Some(tab_idx))?;
+        self.row_label(row_idx)
     }
 
     /// A session row (`SessionRowItem`), `flat` for a collapsed group's current one; none for a
@@ -418,9 +449,7 @@ impl Ctx<'_, '_> {
         let (row, it) = (&self.rows[i], &self.items[i]);
         let info = it.session?;
         let group = self.group_of.get(&i).copied();
-        let st = &self.s.project_state.customize;
-        // A server's label where several mix: in one list, or a project spanning servers.
-        let label = (st.show.server_labels && group.is_none_or(|g| g.kind == Kind::All || g.spans_servers)).then(|| crate::servers::runtime::tag(&it.server)).flatten();
+        let label = self.row_label(i);
         // Rows outside a project group carry their project's avatar; subagents follow their parent.
         let project = it.project.filter(|_| group.is_none_or(|g| g.kind != Kind::Project) && row.parent.is_none());
         let depth = if flat { 0 } else { anchor(self.rows, self.by_key, i).1 };

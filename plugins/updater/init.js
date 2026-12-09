@@ -8,9 +8,18 @@
 
 const plugin = require("@opencode/plugin");
 const machine = require("./machine");
-const action = require("./action");
-const whatsnew = require("./whatsnew");
-const view = require("./view");
+let _action = null;
+function getAction() {
+    return _action || (_action = require("./action.js"));
+}
+let _whatsnew = null;
+function getWhatsNew() {
+    return _whatsnew || (_whatsnew = require("./whatsnew.js"));
+}
+let _view = null;
+function getView() {
+    return _view || (_view = require("./view.js"));
+}
 
 module.exports = plugin.defineWindow((ctx) => {
     const I18n = ctx.GetService("I18n");
@@ -24,6 +33,7 @@ module.exports = plugin.defineWindow((ctx) => {
     const Images = ctx.GetService("Images");
     const Theme = ctx.GetService("Theme");
     const releaseNotes = Store.Value("releaseNotes", { enabled: true });
+    const autoCheck = Store.Value("autoCheck", { enabled: true });
     const installOnQuit = Store.Value("installOnQuit", { enabled: false });
     const seen = Store.Value("seen", {});
     const changed = ctx.CreateSignal();
@@ -32,6 +42,14 @@ module.exports = plugin.defineWindow((ctx) => {
     // Settings › Updates never throw on null dereference.
     function asObject(value) {
         return value !== null && typeof value === "object" && !Array.isArray(value) ? value : {};
+    }
+
+    function boolPref(value, fallback) {
+        if (typeof value === "boolean") {
+            return value;
+        }
+        const obj = asObject(value);
+        return typeof obj.enabled === "boolean" ? obj.enabled : fallback;
     }
 
     let windowState = machine.initial;
@@ -166,7 +184,7 @@ module.exports = plugin.defineWindow((ctx) => {
             }
             return {
                 label: I18n.T("status.label"),
-                title: I18n.T(action(state, windowState).label),
+                title: I18n.T(getAction()(state, windowState).label),
                 busy: phase === "installing",
             };
         },
@@ -176,8 +194,13 @@ module.exports = plugin.defineWindow((ctx) => {
     });
 
     const isDesktop = App.Platform !== "web";
+    // Linux builds open external package download links via xdg-open and never stage in-app updates.
+    const supportsInstallOnQuit = App.Platform === "macos" || App.Platform === "windows";
     const settingsEntries = [{ id: "settings-release-notes", title: I18n.T("releaseNotes.title") }];
     if (isDesktop) {
+        settingsEntries.push({ id: "settings-auto-check", title: I18n.T("autoCheck.title") });
+    }
+    if (supportsInstallOnQuit) {
         settingsEntries.push({ id: "settings-install-on-quit", title: I18n.T("installOnQuit.title") });
     }
     settingsEntries.push({ id: "settings-check-updates", title: I18n.T("check.title") });
@@ -189,19 +212,24 @@ module.exports = plugin.defineWindow((ctx) => {
         entries: settingsEntries,
         render(v) {
             const state = Updater.State();
-            const current = action(state, windowState);
+            const current = getAction()(state, windowState);
             const enabled = asObject(releaseNotes.Get()).enabled !== false;
             const updaterDisabled = state == null || state.phase === "disabled";
+            const installOnQuitDisabled = updaterDisabled || state.phase === "download-required";
+            const autoCheckOn = boolPref(autoCheck.Get(), true);
             const quitOn = asObject(installOnQuit.Get()).enabled === true;
             return v.Memo(
                 "updates",
-                `${current.label}:${current.description || ""}:${current.run || ""}:${enabled}:${updaterDisabled}:${quitOn}:${changed.Version()}:${I18n.Locale().id}`,
+                `${current.label}:${current.description || ""}:${current.run || ""}:${enabled}:${updaterDisabled}:${installOnQuitDisabled}:${autoCheckOn}:${quitOn}:${changed.Version()}:${I18n.Locale().id}`,
                 () =>
-                    view.section(I18n, v, {
+                    getView().section(I18n, v, {
                         releaseNotes: enabled,
-                        showInstallOnQuit: isDesktop,
+                        showAutoCheck: isDesktop,
+                        showInstallOnQuit: supportsInstallOnQuit,
+                        autoCheck: autoCheckOn,
+                        autoCheckDisabled: updaterDisabled,
                         installOnQuit: quitOn,
-                        installOnQuitDisabled: updaterDisabled,
+                        installOnQuitDisabled,
                         label: current.label,
                         description: current.description,
                         // Disabled while the action runs, or with no updater in this build.
@@ -209,11 +237,14 @@ module.exports = plugin.defineWindow((ctx) => {
                         toggle(on) {
                             releaseNotes.Set({ enabled: on });
                         },
+                        toggleAutoCheck(on) {
+                            autoCheck.Set({ enabled: on });
+                        },
                         toggleInstallOnQuit(on) {
                             installOnQuit.Set({ enabled: on });
                         },
                         run() {
-                            const run = action(Updater.State(), windowState).run;
+                            const run = getAction()(Updater.State(), windowState).run;
                             if (run) {
                                 act(run);
                             }
@@ -275,7 +306,7 @@ module.exports = plugin.defineWindow((ctx) => {
                       : "";
             const dark = Theme.IsDark();
             return v.Memo("release-dialog", `${highlightIndex}:${picture}:${dark}:${I18n.Locale().id}`, () =>
-                view.highlights(I18n, v, {
+                getView().highlights(I18n, v, {
                     highlights,
                     index: highlightIndex,
                     dark,
@@ -295,13 +326,26 @@ module.exports = plugin.defineWindow((ctx) => {
         },
     });
 
-    // What's New after an update (`whats-new-machine.ts`).
+    // What's New after an update (`whats-new-machine.ts`). Skip loading `whatsnew.js` on
+    // unchanged versions, first runs, and disabled release notes (same transition as `whatsnew.init`).
     const previous = asObject(seen.Get());
-    let [whatsState, startEffects] = whatsnew.init({
-        version: App.Version,
-        previousVersion: typeof previous.version === "string" ? previous.version : null,
-        enabled: asObject(releaseNotes.Get()).enabled !== false,
-    });
+    const previousVersion = typeof previous.version === "string" ? previous.version : null;
+    const notesEnabled = asObject(releaseNotes.Get()).enabled !== false;
+    let whatsState;
+    let startEffects;
+    if (!App.Version || previousVersion === App.Version) {
+        whatsState = { status: "done" };
+        startEffects = [];
+    } else if (!previousVersion || !notesEnabled) {
+        whatsState = { status: "done" };
+        startEffects = [{ type: "mark-seen", version: App.Version }];
+    } else {
+        [whatsState, startEffects] = getWhatsNew().init({
+            version: App.Version,
+            previousVersion,
+            enabled: notesEnabled,
+        });
+    }
     let timer = null;
 
     function runWhatsNew(effect) {
@@ -322,8 +366,9 @@ module.exports = plugin.defineWindow((ctx) => {
             });
             task.spawn(async () => {
                 try {
+                    const wn = getWhatsNew();
                     const res = await Http.FetchAsync({
-                        url: whatsnew.CHANGELOG_URL,
+                        url: wn.CHANGELOG_URL,
                         headers: { Accept: "application/json" },
                         timeout: effect.timeout,
                     });
@@ -334,7 +379,7 @@ module.exports = plugin.defineWindow((ctx) => {
                     dispatchWhatsNew({
                         type: "loaded",
                         content: {
-                            highlights: whatsnew.highlights(res.json, effect.version, effect.previousVersion),
+                            highlights: wn.highlights(res.json, effect.version, effect.previousVersion),
                         },
                     });
                 } catch (_err) {
@@ -345,7 +390,10 @@ module.exports = plugin.defineWindow((ctx) => {
     }
 
     function dispatchWhatsNew(event) {
-        const [next, effects] = whatsnew.transition(whatsState, event);
+        if (whatsState.status === "done") {
+            return;
+        }
+        const [next, effects] = getWhatsNew().transition(whatsState, event);
         whatsState = next;
         for (const effect of effects) {
             runWhatsNew(effect);

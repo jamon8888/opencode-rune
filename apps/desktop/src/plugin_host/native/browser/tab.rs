@@ -54,21 +54,12 @@ fn tab_asyncs(ctx: &mut HostCtx<'_>) -> JsResult<BrowserTabAsyncs> {
     if let Some(existing) = ctx.get_user_data::<BrowserTabAsyncs>() {
         return Ok(existing);
     }
-    let raw_devtools = ctx.async_fn("BrowserTab.DevtoolsAsync", |ctx, args, done| {
-        devtools::devtools(ctx, args, done).map_err(|e| e.to_val(ctx))
-    });
-    let raw_site_cookies = ctx.async_fn("BrowserTab.SiteCookiesAsync", |ctx, args, done| {
-        devtools::site_cookies(ctx, args, done).map_err(|e| e.to_val(ctx))
-    });
-    let raw_clear_site = ctx.async_fn("BrowserTab.ClearSiteAsync", |ctx, args, done| {
-        devtools::clear_site(ctx, args, done).map_err(|e| e.to_val(ctx))
-    });
-    let raw_clear_cache = ctx.async_fn("BrowserTab.ClearCacheAsync", |ctx, args, done| {
-        chrome::clear_cache(ctx, args, done).map_err(|e| e.to_val(ctx))
-    });
-    let raw_read_file = ctx.async_fn("BrowserTab.ReadFileAsync", |ctx, args, done| {
-        chrome::read_file(ctx, args, done).map_err(|e| e.to_val(ctx))
-    });
+    use opencode_plugin_runtime::js::tracked_async_fn;
+    let raw_devtools = tracked_async_fn(ctx, "BrowserTab.DevtoolsAsync", devtools::devtools)?;
+    let raw_site_cookies = tracked_async_fn(ctx, "BrowserTab.SiteCookiesAsync", devtools::site_cookies)?;
+    let raw_clear_site = tracked_async_fn(ctx, "BrowserTab.ClearSiteAsync", devtools::clear_site)?;
+    let raw_clear_cache = tracked_async_fn(ctx, "BrowserTab.ClearCacheAsync", chrome::clear_cache)?;
+    let raw_read_file = tracked_async_fn(ctx, "BrowserTab.ReadFileAsync", chrome::read_file)?;
     let wrapped = opencode_plugin_runtime::chunk::eval_call(
         ctx,
         "=BrowserTab.asyncs",
@@ -319,10 +310,12 @@ pub(super) fn tab(ctx: &mut HostCtx<'_>, id: u64) -> JsResult<Val> {
         let o: opencode_plugin_spec::BrowserShowOptions =
             arg_opt_decode(ctx, args, 0, "BrowserShowOptions")?;
         let scope = scope::TabScope::capture(ctx);
-        later(ctx, id, "BrowserTab:Show", move |s, id, _| {
+        later(ctx, id, "BrowserTab:Show", move |s, id, tx| {
             let Some(sid) = scope.target_session(s, o.session_id.as_deref()) else { return };
-            s.register_existing_browser_tab_for_session(&sid, id, o.background != Some(true));
-            s.workspace_panes.browser.host.focus_tab(id);
+            s.show_pane_tab(tx, |s| {
+                s.register_existing_browser_tab_for_session(&sid, id, o.background != Some(true));
+                s.workspace_panes.browser.host.focus_tab(id);
+            });
         })?;
         Ok(Val::UNDEFINED)
     });

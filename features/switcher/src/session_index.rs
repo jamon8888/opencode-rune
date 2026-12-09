@@ -51,6 +51,10 @@ pub(crate) fn session_matches(host: &dyn SwitcherHost, q: &str, group: &'static 
     for (score, updated, id) in search_index::find_sessions(host, scope, q, limit) {
         let Some(s) = search_index::search_session(host, &id) else { continue };
         let s = sw.loaded.iter().find(|x| x.id == s.id && x.updated >= s.updated).unwrap_or(s);
+        // The newer copy may be listed otherwise now (unarchived from its row, or archived).
+        if !titles && !listed.has(s.archived.is_some()) {
+            continue;
+        }
         hits.push((score, updated, s));
     }
     let needle = q.trim().to_lowercase();
@@ -102,9 +106,9 @@ pub(crate) fn session_matches(host: &dyn SwitcherHost, q: &str, group: &'static 
     hits.into_iter()
         .map(|(_, _, s)| Entry {
             key: format!("session:{}", s.id),
-            action: Action::Session(s.id.clone()),
+            action: Action::Session(s.id.to_string()),
             title: title_of(s),
-            project: s.project.clone(),
+            project: s.project.as_str().to_owned(),
             description: project_label(host, s),
             hint: None,
             chord: None,

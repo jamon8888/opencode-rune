@@ -5,8 +5,10 @@
 //! Renders through `opencode_ui::widgets::sized_modal` with `DialogSize::Large`.
 
 use opencode_i18n::t;
-use opencode_ui::dialog::DialogSize;
+use opencode_ui::dialog::{DialogSize, TITLE};
+use opencode_ui::focus::FocusExt;
 use opencode_ui::palette::{Elevate as _, Pal, kit};
+use opencode_ui::style::UI_SMALL;
 use opencode_ui::widgets::{BODY, DIALOG_CLOSE, Fit, button, dialog_window, sized_modal, status_dot};
 use rune::{Cx, El, Key, KeyEvent, TextEdit, TextStyle, Tx, col, el, icon, row, rule, spacer, text};
 use rune_kit::{ButtonVariant, TextInput};
@@ -22,13 +24,12 @@ pub const OVERLAY_ID: &str = "plugin.inspector";
 const REPL_INPUT_KEY: &str = "plugin-inspector-repl-input";
 const CLOSE_BTN_KEY: &str = "plugin-inspector-close";
 
-const TITLE: TextStyle = TextStyle::new(15.0, 560.0).lh(20.0).tracking(-0.13);
-const VERSION: TextStyle = TextStyle::new(12.0, 440.0).lh(16.0).mono();
-const BADGE_TXT: TextStyle = TextStyle::new(11.0, 520.0).lh(14.0);
-const METRIC_LABEL: TextStyle = TextStyle::new(11.0, 500.0).lh(14.0);
+const VERSION: TextStyle = UI_SMALL.mono();
+const BADGE_TXT: TextStyle = TextStyle::new(11.0, 530.0).lh(14.0);
+const METRIC_LABEL: TextStyle = TextStyle::new(11.0, 440.0).lh(14.0);
 const METRIC_VAL: TextStyle = TextStyle::new(12.0, 530.0).lh(16.0).mono().features("'tnum' 1");
-const MONO: TextStyle = TextStyle::new(12.0, 440.0).lh(17.0).mono();
-const MONO_SMALL: TextStyle = TextStyle::new(11.0, 500.0).lh(15.0).mono().features("'tnum' 1");
+const MONO: TextStyle = UI_SMALL.mono().lh(18.0);
+const MONO_SMALL: TextStyle = TextStyle::new(11.0, 530.0).lh(16.0).mono().features("'tnum' 1");
 const SECTION_TITLE: TextStyle = TextStyle::new(12.0, 530.0).lh(16.0);
 
 pub(crate) static PLUGIN_INSPECTOR: opencode_kernel::Slot<InspectorSlot> = opencode_kernel::Slot::new();
@@ -60,8 +61,6 @@ pub enum InspectorState {
 #[derive(Default)]
 pub struct InspectorSlot {
     pub state: InspectorState,
-    /// Scratch field returned by `TextInput::on_edit` only if a late edit arrives after close.
-    scratch: TextEdit,
 }
 
 pub enum InspectorEvent {
@@ -362,7 +361,7 @@ fn dialog_shell(p: &Pal, label: String, inner: El) -> El {
         .label(label)
         .w_full()
         .h_full()
-        .radius(6.0)
+        .radius(12.0)
         .fill(p.layer1)
         .elevate(p.overlay)
         .modal_tx(true, |s: &mut App, tx: &mut Tx| dismiss(s, tx))
@@ -376,14 +375,14 @@ fn inspector_card(p: &Pal, lp: &Plugin, session: &InspectorSession) -> El {
         .key("plugin-inspector-inner")
         .w_full()
         .h_full()
-        .clip_rounded(6.0)
+        .clip_rounded(12.0)
         .child(header(p, lp))
-        .child(rule(1.0, p.border))
+        .child(rule(0.5, p.border))
         .child(metrics_strip(p, lp))
-        .child(rule(1.0, p.border))
+        .child(rule(0.5, p.border))
         .children(last_error.as_deref().map(|err| error_banner(p, err)))
         .child(logs_pane(p, &lp.manifest.id, &lines, last_error.is_some()))
-        .child(rule(1.0, p.border))
+        .child(rule(0.5, p.border))
         .child(repl_bar(p, lp, session));
     dialog_shell(p, format!("{} — {}", t!("rune.plugins.inspector.title"), lp.manifest.name), inner)
 }
@@ -405,30 +404,30 @@ fn missing_card(p: &Pal, plugin_id: &str) -> El {
         .center()
         .padding(24.0)
         .child(text(t!("rune.plugins.inspector.missing")).font(BODY).color(p.muted));
-    let inner = col().w_full().h_full().clip_rounded(6.0).child(head).child(rule(1.0, p.border)).child(body);
+    let inner = col().w_full().h_full().clip_rounded(12.0).child(head).child(rule(0.5, p.border)).child(body);
     dialog_shell(p, t!("rune.plugins.inspector.title").to_owned(), inner)
 }
 
 fn header(p: &Pal, lp: &Plugin) -> El {
-    let k = kit(p);
+    let k = &kit(p);
     let id = lp.manifest.id.clone();
     let (status_key, status_label, status_color) = status_meta(p, &lp.life);
     let status_pill = row()
         .key("plugin-inspector-status")
-        .h(22.0)
-        .pl(4.0)
-        .pr(8.0)
+        .h(20.0)
+        .pl(3.0)
+        .pr(7.0)
         .gap(2.0)
         .center_y()
-        .radius(11.0)
+        .radius(4.0)
         .fill(p.layer2)
-        .border(0.5, p.border)
+        .box_shadow(Pal::ring_in(p.border))
         .child(status_dot(p, status_key))
         .child(text(status_label).font(BADGE_TXT).color(status_color));
     let can_reload = matches!(lp.life, Life::Running(_) | Life::Errored { .. } | Life::Dormant);
     let reload_btn = can_reload.then(|| {
         button(t!("rune.plugins.reload").to_owned(), ButtonVariant::Ghost)
-            .on_press_tx(move |app: &mut App, tx: &mut Tx| {
+            .on_press(move |app: &mut App, tx: &mut Tx| {
                 tx.instant();
                 if dormant::wake(app, &id, dormant::Why::Use) {
                     return;
@@ -456,15 +455,19 @@ fn header(p: &Pal, lp: &Plugin) -> El {
 }
 
 fn close_button(p: &Pal) -> El {
+    let close_label = t!("rune.plugins.inspector.close");
     el().key(CLOSE_BTN_KEY)
         .role("button")
-        .label_static(t!("rune.plugins.inspector.close"))
+        .label_static(close_label)
+        .help(close_label)
+        .help_keys([t!("common.key.esc")])
         .size(28.0, 28.0)
         .radius(6.0)
         .center()
+        .focus_default(p)
         .hover(p.hover)
         .press(p.pressed)
-        .on_press_tx(|s: &mut App, tx: &mut Tx| dismiss(s, tx))
+        .on_press(|s: &mut App, tx: &mut Tx| dismiss(s, tx))
         .child(icon(&DIALOG_CLOSE, 16.0).color(p.icon_muted))
 }
 
@@ -523,9 +526,9 @@ fn metric_cell(p: &Pal, id: &str, label: &'static str, value: String, grow: f32)
         .px(8.0)
         .py(6.0)
         .gap(2.0)
-        .radius(5.0)
+        .radius(6.0)
         .fill(p.layer1)
-        .border(0.5, p.border_muted)
+        .box_shadow(Pal::ring_in(p.border_muted))
         .child(text(label).font(METRIC_LABEL).color(p.faint).truncate())
         .child(text(value).font(METRIC_VAL).color(p.text).truncate())
 }
@@ -565,23 +568,25 @@ fn last_error_text(lp: &Plugin) -> Option<String> {
 }
 
 fn error_banner(p: &Pal, err: &str) -> El {
-    let body = col()
+    let content = col()
         .w_full()
         .px(16.0)
         .py(8.0)
         .gap(4.0)
-        .fill(p.layer2)
         .child(text(t!("rune.plugins.inspector.error.title")).font(SECTION_TITLE).color(p.danger))
         .child(text(err.to_owned()).font(MONO).color(p.text).wrap().w_full());
-    col().key("plugin-inspector-error-banner").w_full().child(body).child(rule(1.0, p.danger))
+    // A long stack trace stays in the banner instead of crushing the logs and REPL below it.
+    let body = col().w_full().max_h(160.0).fill(p.layer2);
+    let body = session_view::scroller::scroller("plugin-inspector-error-scroll").build::<App>(p, body, content);
+    col().key("plugin-inspector-error-banner").w_full().child(body).child(rule(0.5, p.danger))
 }
 
 fn logs_pane(p: &Pal, plugin_id: &str, lines: &[console::Line], has_error: bool) -> El {
-    let k = kit(p);
+    let k = &kit(p);
     let copy_id = plugin_id.to_owned();
     let copy_btn = button(t!("rune.plugins.inspector.logs.copy").to_owned(), ButtonVariant::Ghost)
         .disabled(lines.is_empty() && !has_error)
-        .on_press_tx(move |s: &mut App, tx: &mut Tx| {
+        .on_press(move |s: &mut App, tx: &mut Tx| {
             let cur_lines = console::lines_for(&copy_id);
             let cur_err = s.plugins.list.iter().find(|lp| lp.manifest.id == copy_id).and_then(last_error_text);
             let payload = format_logs_for_copy(&cur_lines, cur_err.as_deref());
@@ -593,16 +598,17 @@ fn logs_pane(p: &Pal, plugin_id: &str, lines: &[console::Line], has_error: bool)
         .key("plugin-inspector-copy-logs");
     let clear_btn = button(t!("rune.plugins.inspector.logs.clear").to_owned(), ButtonVariant::Ghost)
         .disabled(lines.is_empty())
-        .on_press_tx(|s: &mut App, tx: &mut Tx| step_tx(s, InspectorEvent::ClearLogs, tx))
+        .on_press(|s: &mut App, tx: &mut Tx| step_tx(s, InspectorEvent::ClearLogs, tx))
         .build(k)
         .key("plugin-inspector-clear-logs");
     let count_pill = row()
         .key("plugin-inspector-logs-count")
         .h(18.0)
-        .px(6.0)
+        .px(5.0)
         .center()
-        .radius(9.0)
+        .radius(4.0)
         .fill(p.layer2)
+        .box_shadow(Pal::ring_in(p.border_muted))
         .child(text(lines.len().to_string()).font(MONO_SMALL).color(p.muted));
     let bar = row()
         .key("plugin-inspector-logs-bar")
@@ -639,7 +645,7 @@ fn logs_pane(p: &Pal, plugin_id: &str, lines: &[console::Line], has_error: bool)
         .grow(1.0)
         .min_h(0.0)
         .child(bar)
-        .child(rule(1.0, p.border_muted))
+        .child(rule(0.5, p.border_muted))
         .child(scroll)
 }
 
@@ -665,9 +671,9 @@ fn log_row(p: &Pal, idx: usize, line: &console::Line) -> El {
         .px(10.0)
         .py(6.0)
         .gap(2.0)
-        .radius(5.0)
+        .radius(6.0)
         .fill(p.bg_base)
-        .border(0.5, border_color)
+        .box_shadow(Pal::ring_in(border_color))
         .child(meta)
         .child(text(line.message.clone()).font(MONO).color(body_color).wrap().w_full())
 }
@@ -699,7 +705,7 @@ fn can_eval(lp: &Plugin) -> bool {
 }
 
 fn repl_bar(p: &Pal, lp: &Plugin, session: &InspectorSession) -> El {
-    let k = kit(p);
+    let k = &kit(p);
     let can_eval = can_eval(lp);
     let placeholder = if can_eval {
         t!("rune.plugins.inspector.repl.placeholder")
@@ -712,12 +718,9 @@ fn repl_bar(p: &Pal, lp: &Plugin, session: &InspectorSession) -> El {
         .placeholder(placeholder.to_owned())
         .label(t!("rune.plugins.inspector.repl.placeholder").to_owned())
         .text_style(MONO)
-        .on_edit(|s: &mut App| {
-            let slot = s.kernel.slots.get_mut(&PLUGIN_INSPECTOR);
-            match &mut slot.state {
-                InspectorState::Open(sess) => sess.repl_input.as_mut(),
-                InspectorState::Closed => &mut slot.scratch,
-            }
+        .on_edit_opt(|s: &mut App| match &mut s.kernel.slots.get_mut(&PLUGIN_INSPECTOR).state {
+            InspectorState::Open(sess) => Some(sess.repl_input.as_mut()),
+            InspectorState::Closed => None,
         })
         .on_key(|s: &mut App, ev, tx| key(s, ev, tx))
         .on_submit(|s: &mut App, tx: &mut Tx| submit_repl(s, tx))
@@ -728,7 +731,7 @@ fn repl_bar(p: &Pal, lp: &Plugin, session: &InspectorSession) -> El {
     }
     let run_btn = button(t!("rune.plugins.inspector.repl.run").to_owned(), ButtonVariant::Contrast)
         .disabled(!can_eval || session.repl_input.text.trim().is_empty())
-        .on_press_tx(|s: &mut App, tx: &mut Tx| submit_repl(s, tx))
+        .on_press(|s: &mut App, tx: &mut Tx| submit_repl(s, tx))
         .build(k)
         .key("plugin-inspector-repl-run");
     row()

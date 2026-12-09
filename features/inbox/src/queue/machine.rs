@@ -15,6 +15,8 @@ use opencode_kit::wire_error::{WireError, WireKind};
 use rune::machine::{Attempt, Effects, Seq};
 use opencode_ui::prompt_history::Entry;
 
+pub use super::edit::{Draft, Edit, merged_text};
+use super::edit::merge;
 pub use super::view::Row;
 use super::view::RowLabel;
 
@@ -26,40 +28,14 @@ pub const GONE_SECS: f64 = 30.0;
 /// How long an undo whose cancel failed waits for the server to say it cancelled the prompt.
 pub const UNDO_DOUBT_SECS: f64 = 60.0;
 
-/// What the composer holds, or held before an edit opened (`EditStash`): its words and pills,
-/// caret, files, paths and mode.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Draft {
-    pub entry: Entry,
-    pub caret: usize,
-    pub files: Vec<Attachment>,
-    pub paths: Vec<PathAttachment>,
-    pub shell: bool,
-}
-
-impl Draft {
-    /// Nothing to send: no words, files or paths.
-    pub fn is_empty(&self) -> bool {
-        self.entry.text.trim().is_empty() && self.files.is_empty() && self.paths.is_empty()
-    }
-}
-
-/// The queued prompt open in the composer (`ActiveEdit`). `stash` is the draft the composer held
-/// before the first row opened; every way out of the edit puts it back. `loaded` is what the row
-/// put in the composer.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Edit {
-    pub id: String,
-    pub loaded: Draft,
-    pub stash: Draft,
-}
-
 /// An edit confirmed from the composer (`EditOperation`). `moved` maps each inbox id the edit
 /// replaces to the id admitted in its place: the original's and, for a queued edit, the prompts
 /// after it, re-admitted to keep their order.
 #[derive(Clone, Debug, PartialEq)]
 pub struct EditOp {
     pub original: String,
+    /// Minted replacement inbox id for `original`, fixed once at confirm time.
+    pub moved_id: String,
     pub delivery: Delivery,
     /// The composer's content, which a failure hands back.
     pub prompt: Draft,
@@ -117,19 +93,20 @@ impl Operation {
         }
     }
 
-    /// The strip hides its row while it runs or waits.
-    fn hides(&self) -> bool {
-        matches!(self, Operation::Steer { .. } | Operation::Remove { .. })
+    /// Removals leave the strip immediately; steers hide only once active (or already admitted) so
+    /// a steer waiting in `pending` stays visible in the strip until promoted onto the timeline.
+    fn hides(&self, active: bool) -> bool {
+        match self {
+            Operation::Remove { .. } => true,
+            Operation::Steer { .. } => active,
+            Operation::Edit(e) if e.delivery == Delivery::Steer => active || e.admitted,
+            _ => false,
+        }
     }
 
     /// Leaves the composer free, so a row can be edited while it runs (`isConcurrent`).
     fn concurrent(&self) -> bool {
         !matches!(self, Operation::Undo { .. } | Operation::First { .. } | Operation::Reorder { .. })
-    }
-
-    /// Has a time bound (`bounded`): every server-backed change, whose reply can be lost.
-    fn bounded(&self) -> bool {
-        true
     }
 
     fn moved(&self) -> &[(String, String)] {
@@ -141,15 +118,13 @@ impl Operation {
     }
 }
 
-/// The change in flight, with its attempt and, for a bounded one, when it times out.
+/// The change in flight, with its attempt and when it times out.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Active {
     pub attempt: Attempt,
     pub operation: Operation,
     due: Option<f64>,
 }
-
-
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub enum State {
@@ -198,6 +173,8 @@ pub enum Event {
     /// prompt reached the transcript; `show`: a prompt the server just confirmed queued.
     Synced { ids: Vec<String>, delivered: bool, show: Option<String> },
     EditStart { id: String, reverted: bool, draft: Draft, loaded: Draft },
+    EditPark { draft: Draft },
+    EditResume { stash: Draft },
     EditCancel,
     /// `ids`: fresh ids, one per queued prompt, for the replacements an edit admits.
     EditConfirm { delivery: Delivery, reverted: bool, prompt: Draft, admission: serde_json::Value, ids: Vec<String>, now: f64 },
@@ -232,12 +209,24 @@ struct Confirm {
 }
 
 #[derive(Debug, PartialEq)]
+pub struct RestoreEdit {
+    pub stash: Draft,
+    pub edited: Draft,
+    pub focus: bool,
+    pub keep: Option<Draft>,
+}
+
+#[derive(Debug, PartialEq)]
 pub enum Effect {
     /// The composer takes the queued prompt, in normal mode, with the caret at its end.
     Load(Draft),
+    /// Swapping away from this session: put `stash` into the composer before `Restore` parks it.
+    Park(Draft),
+    /// Swapping back to this session: put the saved `draft` of the open edit into the composer.
+    Resume(Draft),
     /// The composer gets its earlier draft back; with `keep`, what was typed into the edit of
-    /// that prompt joins it.
-    Restore { stash: Draft, focus: bool, keep: Option<Draft> },
+    /// that prompt joins it (`edited` when the session was parked).
+    Restore(Box<RestoreEdit>),
     /// Words join what the composer holds: an undone prompt's, or a failed edit's.
     Merge { text: String, files: Vec<Attachment>, paths: Vec<PathAttachment> },
     Run { attempt: Attempt, operation: Operation },
@@ -249,6 +238,12 @@ pub enum Effect {
     Reverted,
     /// "Leave shell mode before undoing a queued prompt".
     UndoShell,
+}
+
+impl Effect {
+    fn restore(edit: Edit, focus: bool, keep: Option<Draft>) -> Self {
+        Self::Restore(Box::new(RestoreEdit { stash: edit.stash, edited: edit.draft, focus, keep }))
+    }
 }
 
 impl Queue {
@@ -269,6 +264,13 @@ impl Queue {
 
     pub fn edit(&self) -> Option<&Edit> {
         match &self.state {
+            State::Editing { edit } | State::EditingWhileMutating { edit, .. } => Some(edit),
+            _ => None,
+        }
+    }
+
+    fn edit_mut(&mut self) -> Option<&mut Edit> {
+        match &mut self.state {
             State::Editing { edit } | State::EditingWhileMutating { edit, .. } => Some(edit),
             _ => None,
         }
@@ -336,7 +338,8 @@ impl Queue {
     /// dropped.
     pub fn rows(&self, items: &[&InboxItem], label: impl Fn(&InboxItem) -> RowLabel) -> Vec<Row> {
         let operations: Vec<&Operation> = self.operations().collect();
-        let hidden: Vec<&str> = self.gone.iter().map(|(g, _)| g.as_str()).chain(operations.iter().filter(|o| o.hides()).map(|o| o.id())).collect();
+        let has_active = self.active().is_some();
+        let hidden: Vec<&str> = self.gone.iter().map(|(g, _)| g.as_str()).chain(operations.iter().enumerate().filter(|(k, o)| o.hides(has_active && *k == 0)).map(|(_, o)| o.id())).collect();
         let edits: Vec<&EditOp> = operations.iter().filter_map(|o| if let Operation::Edit(e) = o { Some(&**e) } else { None }).collect();
         let queued: Vec<&&InboxItem> = items.iter().filter(|i| !hidden.contains(&i.id.as_str())).collect();
         let listed = |id: &str| queued.iter().any(|i| i.id == id);
@@ -346,11 +349,8 @@ impl Queue {
             .filter_map(|item| {
                 let id = item.id.as_str();
                 // A re-admitted copy stays hidden while the row it replaces is listed, so the strip
-                // keeps its order; a steered edit leaves the strip once the server admits it.
+                // keeps its order; an active steered edit's original is hidden by `Operation::hides`.
                 if moves.iter().any(|(old, next)| next == id && listed(old)) {
-                    return None;
-                }
-                if edits.iter().any(|e| e.original == id && e.admitted && e.delivery == Delivery::Steer) {
                     return None;
                 }
                 let edit = edits.iter().rev().find(|e| e.original == id || e.moved.iter().any(|(o, n)| *o == e.original && n == id));
@@ -359,10 +359,12 @@ impl Queue {
                     |e| {
                         let base = label(item);
                         let quotes = if e.text.is_empty() { 0 } else { base.quotes + usize::from(base.preview.is_some()) };
-                        RowLabel { text: e.text.clone(), preview: None, quotes, files: e.files }
+                        RowLabel { text: e.text.clone(), preview: None, quotes, files: e.files, comments: base.comments }
                     },
                 );
-                Some(l.into_row(id.to_owned(), moves.iter().any(|(old, next)| old == id || next == id)))
+                let pending = moves.iter().any(|(old, next)| old == id || next == id)
+                    || operations.iter().any(|o| matches!(o, Operation::Steer { id: sid } if sid == id));
+                Some(l.into_row(id.to_owned(), pending))
             })
             .collect();
         match self.active().map(|a| &a.operation) {
@@ -400,12 +402,26 @@ impl Queue {
                 effects
             }
             Event::EditStart { id, reverted, draft, loaded } => self.start_edit(id, reverted, draft, loaded, rows),
+            Event::EditPark { draft } => match self.edit_mut() {
+                Some(edit) => {
+                    edit.draft = draft;
+                    Effects::one(Effect::Park(edit.stash.clone()))
+                }
+                None => Effects::none(),
+            },
+            Event::EditResume { stash } => match self.edit_mut() {
+                Some(edit) => {
+                    edit.stash = stash;
+                    Effects::one(Effect::Resume(edit.draft.clone()))
+                }
+                None => Effects::none(),
+            },
             Event::EditCancel => match self.close_edit() {
-                Some(edit) => Effects::one(Effect::Restore { stash: edit.stash, focus: true, keep: None }),
+                Some(edit) => Effects::one(Effect::restore(edit, true, None)),
                 None => Effects::none(),
             },
             Event::Leave => match self.close_edit() {
-                Some(edit) => Effects::one(Effect::Restore { stash: edit.stash, focus: false, keep: None }),
+                Some(edit) => Effects::one(Effect::restore(edit, false, None)),
                 None => Effects::none(),
             },
             Event::EditConfirm { delivery, reverted, prompt, admission, ids, now } => self.confirm(Confirm { delivery, reverted, prompt, admission, ids }, rows, base_rows, now),
@@ -424,6 +440,9 @@ impl Queue {
             }
             Event::Moved { attempt, moved } => {
                 if let Some(Operation::Edit(e)) = self.current_mut(attempt) {
+                    if let Some((_, n)) = moved.iter().find(|(o, _)| *o == e.original) {
+                        e.moved_id.clone_from(n);
+                    }
                     e.moved = moved;
                 } else if let Some(Operation::Reorder { moved: m, .. }) = self.current_mut(attempt) {
                     *m = moved;
@@ -470,45 +489,46 @@ impl Queue {
 
     fn synced(&mut self, ids: &[String], show: Option<&str>) -> Effects<Effect> {
         self.gone.retain(|(g, _)| ids.contains(g) && show != Some(g.as_str()));
-        // A replacement in flight can continue a finished one's chain.
+        // A replacement in flight (including an optimistic steer not listed in `queued()`) can
+        // continue a finished edit/reorder chain and must stay intact across mid-flight syncs.
+        let in_steer = |t: &str| {
+            self.operations().any(|op| match op {
+                Operation::Steer { id } => id == t,
+                Operation::Edit(e) if e.delivery == Delivery::Steer => e.original == t || e.moved_id == t || e.moved.iter().any(|(o, n)| o == t || n == t),
+                _ => false,
+            })
+        };
         let chains = self.moved();
         let reaches = |start: &str| {
             let mut at = start;
             for _ in 0..chains.len() {
                 match chains.iter().find(|(o, _)| o == at) {
-                    Some((_, next)) if ids.contains(next) => return true,
+                    Some((_, next)) if ids.contains(next) || in_steer(next) => return true,
                     Some((_, next)) => at = next,
                     None => return false,
                 }
             }
             false
         };
-        let kept: Vec<(String, String)> = self.moved.iter().filter(|(_, next)| ids.contains(next) || reaches(next)).cloned().collect();
+        let kept: Vec<(String, String)> = self.moved.iter().filter(|(_, next)| ids.contains(next) || in_steer(next) || reaches(next)).cloned().collect();
         self.moved = kept;
         let Some(edit) = self.edit().filter(|e| !ids.contains(&e.id)) else { return Effects::none() };
         // The server delivered or cancelled the prompt being edited: the composer gets its
         // earlier draft back, and keeps whatever was typed into the edit.
         let keep = Some(edit.loaded.clone());
         let Some(edit) = self.close_edit() else { return Effects::none() };
-        Effects::one(Effect::Restore { stash: edit.stash, focus: true, keep })
+        Effects::one(Effect::restore(edit, true, keep))
     }
 
     fn start_edit(&mut self, id: String, reverted: bool, draft: Draft, loaded: Draft, rows: &[Row]) -> Effects<Effect> {
         // Other rows stay editable while an edit, steer or removal runs; the row it's changing
         // ignores clicks and shows pending until the server catches up.
-        if self.active().is_some_and(|a| !a.operation.concurrent()) || !rows.iter().any(|r| r.id == id && !r.pending) {
-            return Effects::none();
-        }
-        // Re-admitting a queued prompt commits a staged revert, which drops every prompt queued
-        // after its boundary.
-        if reverted {
-            return Effects::one(Effect::Reverted);
-        }
-        if self.editing() == Some(id.as_str()) {
-            return Effects::none();
-        }
+        if self.active().is_some_and(|a| !a.operation.concurrent()) || !rows.iter().any(|r| r.id == id && !r.pending) { return Effects::none(); }
+        // Re-admitting a queued prompt commits a staged revert, dropping prompts after its boundary.
+        if reverted { return Effects::one(Effect::Reverted); }
+        if self.editing() == Some(id.as_str()) { return Effects::none(); }
         let stash = self.edit().map_or(draft, |e| e.stash.clone());
-        let edit = Edit { id, loaded: loaded.clone(), stash };
+        let edit = Edit { id, loaded: loaded.clone(), draft: loaded.clone(), stash };
         self.state = match std::mem::take(&mut self.state) {
             State::Idle | State::Editing { .. } => State::Editing { edit },
             State::Mutating { active, pending } | State::EditingWhileMutating { active, pending, .. } => State::EditingWhileMutating { edit, active, pending },
@@ -520,10 +540,7 @@ impl Queue {
         let (edit, next) = match std::mem::take(&mut self.state) {
             State::Editing { edit } => (edit, State::Idle),
             State::EditingWhileMutating { edit, active, pending } => (edit, State::Mutating { active, pending }),
-            other => {
-                self.state = other;
-                return None;
-            }
+            other => { self.state = other; return None; }
         };
         self.state = next;
         Some(edit)
@@ -538,11 +555,12 @@ impl Queue {
         self.close_edit();
         // The composer returns to the draft it held before the edit and the strip shows the
         // edited prompt as pending; a failure hands the edit back.
-        let mut effects = Effects::one(Effect::Restore { stash: edit.stash.clone(), focus: true, keep: None });
+        let mut effects = Effects::one(Effect::restore(edit.clone(), true, None));
         if prompt.is_empty() {
             return effects;
         }
-        let pristine = prompt.entry.text.trim() == edit.loaded.entry.text.trim() && prompt.files == edit.loaded.files && prompt.paths == edit.loaded.paths;
+        fn pills(e: &Entry) -> Vec<(&str, &str)> { e.pills.iter().filter(|(_, id)| id.starts_with("attachment:")).filter_map(|(r, id)| Some((id.as_str(), e.text.get(r.clone())?))).collect() }
+        let pristine = prompt.entry.text.trim() == edit.loaded.entry.text.trim() && prompt.files == edit.loaded.files && prompt.paths == edit.loaded.paths && pills(&prompt.entry) == pills(&edit.loaded.entry);
         if pristine && delivery == Delivery::Queue {
             return effects;
         }
@@ -557,10 +575,12 @@ impl Queue {
             (Delivery::Queue, Some(at)) => rows[at + 1..].iter().collect(),
             _ => Vec::new(),
         };
-        let moved = std::iter::once(edit.id.clone()).chain(after.iter().map(|r| r.id.clone())).zip(ids).collect();
+        let mut ids = ids.into_iter();
+        let moved_id = ids.next().unwrap_or_else(opencode_kit::client::message_id);
+        let moved = std::iter::once((edit.id.clone(), moved_id.clone())).chain(after.iter().map(|r| r.id.clone()).zip(ids)).collect();
         let text = prompt.entry.text.trim().to_owned();
         let files = prompt.files.len() + prompt.paths.len();
-        let op = EditOp { original: edit.id, delivery, prompt, admission, text, files, moved, admitted: false };
+        let op = EditOp { original: edit.id, moved_id, delivery, prompt, admission, text, files, moved, admitted: false };
         effects.extend(self.enqueue(Operation::Edit(Box::new(op)), base_rows, now));
         effects
     }
@@ -615,7 +635,7 @@ impl Queue {
         if self.editing() == Some(operation.id())
             && let Some(edit) = self.close_edit()
         {
-            effects.push(Effect::Restore { stash: edit.stash, focus: true, keep: None });
+            effects.push(Effect::restore(edit, true, None));
         }
         effects.extend(self.enqueue(operation, base_rows, now));
         effects
@@ -637,7 +657,7 @@ impl Queue {
         // A new change to the doubted prompt decides it: its words don't come back on their own.
         self.doubt.take_if(|d| d.id == operation.id());
         let attempt = self.seq.next();
-        let due = operation.bounded().then_some(now + MUTATION_TIMEOUT_SECS);
+        let due = Some(now + MUTATION_TIMEOUT_SECS);
         let concurrent = operation.concurrent();
         let active = Active { attempt, operation: operation.clone(), due };
         let mut effects = Effects::none();
@@ -648,7 +668,8 @@ impl Queue {
                 State::EditingWhileMutating { edit, active, pending }
             }
             State::Editing { edit } | State::EditingWhileMutating { edit, .. } => {
-                effects.push(Effect::Restore { stash: edit.stash, focus: true, keep: Some(edit.loaded) });
+                let keep = Some(edit.loaded.clone());
+                effects.push(Effect::restore(edit, true, keep));
                 State::Mutating { active, pending }
             }
             State::Idle | State::Mutating { .. } => State::Mutating { active, pending },
@@ -751,18 +772,7 @@ impl Queue {
 
 /// Target index for moving `id` ahead of queued prompts, immediately after any still-queued `after` IDs.
 fn after_index(rows: &[Row], id: &str, after: &[String]) -> usize {
-    let mut at = 0;
-    let mut k = 0;
-    for r in rows {
-        if r.id == id {
-            continue;
-        }
-        k += 1;
-        if after.iter().any(|a| a == &r.id) {
-            at = k;
-        }
-    }
-    at
+    rows.iter().filter(|r| r.id != id).enumerate().fold(0, |at, (k, r)| if after.iter().any(|a| a == &r.id) { k + 1 } else { at })
 }
 
 /// Turns a waiting [`Operation::First`] into an active [`Operation::Reorder`] against `base_rows`.
@@ -774,22 +784,4 @@ fn activate(operation: Operation, base_rows: &[Row]) -> Operation {
         rows.insert(at, first);
     }
     Operation::Reorder { kind: ReorderKind::First { id, after }, rows, moved: Vec::new() }
-}
-
-/// A failed edit's words join the draft an open edit stashed (`mergePrompt`).
-fn merge(into: &mut Draft, prompt: Draft) {
-    into.entry.text = merged_text(&into.entry.text, &prompt.entry.text);
-    into.caret = into.entry.text.len();
-    into.files.extend(prompt.files);
-    into.paths.extend(prompt.paths);
-}
-
-/// `appendPrompt`: a paragraph break between two prompts with words; a prompt of only files adds
-/// none.
-pub fn merged_text(draft: &str, prompt: &str) -> String {
-    match (draft.trim_end().is_empty(), prompt.trim().is_empty()) {
-        (true, _) => prompt.to_owned(),
-        (false, true) => draft.to_owned(),
-        (false, false) => format!("{}\n\n{prompt}", draft.trim_end()),
-    }
 }

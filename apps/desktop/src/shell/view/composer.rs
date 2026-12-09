@@ -12,10 +12,23 @@ pub(super) mod touch;
 // ---------------------------------------------------------------------------------------------
 // Composer and status bar
 
-pub(super) fn composer_dock(s: &App, p: &Pal) -> El {
+/// Precomputed untracked inputs for `composer-dock`, shared with the enclosing `session` page
+/// region so global edge-slot updates (4 Hz `window.bottom` / `window.right`) reuse the whole
+/// session subtree without double-hashing `composer_surfaces_version`.
+pub(super) fn composer_dock_hash(
+    s: &App,
+    p: &Pal,
+    composer_surfaces_ver: u64,
+    pill_tip_ver: u64,
+    known_session_ver: Option<(&str, u64)>,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
     let (session_ver, is_child) = match &*s.route {
         Route::Session { id, .. } => (
-            Some(crate::plugin_host::services::session_version(s, id)),
+            Some(known_session_ver.filter(|(k, _)| *k == id).map_or_else(
+                || crate::plugin_host::services::session_version(s, id),
+                |(_, v)| v,
+            )),
             s.session(id).is_some_and(|i| i.parent.is_some()),
         ),
         _ => (None, false),
@@ -32,14 +45,28 @@ pub(super) fn composer_dock(s: &App, p: &Pal) -> El {
         session_view::scroller::device_scale().to_bits(),
         crate::keymap::overrides::version(),
         crate::speech::listening(s),
-        crate::plugin_host::surfaces_version(s),
-        (
-            crate::plugin_host::ui::tooltip::slot_version_any(s, &["pill:"]),
-            crate::plugin_host::services::composer_state::ghost_version(s),
-        ),
+        composer_surfaces_ver,
+        (pill_tip_ver, crate::plugin_host::services::composer_state::ghost_version(s)),
         (session_ver, is_child),
         rune::Tracked::untracked(&s.composer),
     );
+    let mut h = std::hash::DefaultHasher::new();
+    inputs.hash(&mut h);
+    h.finish()
+}
+
+pub(super) fn composer_dock(s: &App, p: &Pal) -> El {
+    let hash = composer_dock_hash(
+        s,
+        p,
+        crate::plugin_host::composer_surfaces_version(s),
+        crate::plugin_host::ui::tooltip::slot_version_any(s, &["pill:"]),
+        None,
+    );
+    composer_dock_with(s, p, hash)
+}
+
+pub(super) fn composer_dock_with(s: &App, p: &Pal, inputs: impl std::hash::Hash) -> El {
     rune::region_with("composer-dock", inputs, || {
         // Child/subagent sessions hide the prompt composer, queue, and free-limit panel, showing
         // only any active question/permission dock (mb-2) above the quiet `SubagentBar`
@@ -99,6 +126,16 @@ pub(crate) fn composer_in(s: &App, p: &Pal, scope: &str) -> El {
     session_view::composer::composer_in(s, p, scope)
 }
 
+fn composer_attachment_pairs(app: &App) -> Vec<(String, String)> {
+    app.composer_ext
+        .attach
+        .files
+        .iter()
+        .map(|f| (opencode_kit::prompt::inline_attachment_key(f), f.name.clone()))
+        .chain(app.composer_ext.attach.paths.iter().map(|p| (opencode_kit::prompt::path_attachment_key(&p.path), p.name.clone())))
+        .collect()
+}
+
 impl session_view::dock::DockHost for App {
     fn dock(&self) -> &session_view::dock::Dock {
         self.kernel.slots.get(&crate::question::QUESTION)
@@ -110,14 +147,23 @@ impl session_view::dock::DockHost for App {
         self.pending_for(id).into_iter().cloned().collect()
     }
     fn dock_parent(&self, id: &str) -> Option<String> {
-        self.session(id).and_then(|i| i.parent.clone())
+        self.session(id).and_then(|i| i.parent.as_deref().map(str::to_owned))
+    }
+    fn dock_session_label(&self, id: &str) -> Option<String> {
+        let info = self.session(id)?;
+        let title = info.title.trim();
+        if !title.is_empty() {
+            return Some(title.to_owned());
+        }
+        let agent = info.agent.trim();
+        (!agent.is_empty()).then(|| opencode_kit::model::capitalize(agent))
     }
     fn dock_auto_accept(&self) -> bool {
         self.settings.auto_accept
     }
     fn dock_question_composer(&self) -> bool {
-        // Test fixtures keep the Classic dock unless a scene opts in (`settings/model.tsx:492-496`).
-        self.settings.question_composer_with_default(self.live())
+        // On by default in every build (`settings/model.tsx`, `opencode#68047`).
+        self.settings.question_composer()
     }
     fn dock_question_submit(&self) -> session_view::dock::question::SubmitKey {
         match self.settings.question_submit {
@@ -156,7 +202,10 @@ impl ComposerHost for App {
         if self.kernel.slots.get(&crate::suggestions::SUGGEST).search.focused {
             return None;
         }
-        self.mention_active().map(|k| format!("mention-{k}")).or_else(|| self.slash_active().map(|id| format!("command-{id}")))
+        self.mention_active()
+            .map(|k| format!("mention-{k}"))
+            .or_else(|| self.directory_active().map(|id| format!("directory-{id}")))
+            .or_else(|| self.slash_active().map(|id| format!("command-{id}")))
     }
     fn composer_edit(&self) -> &TextEdit {
         rune::Tracked::untracked(&self.composer)
@@ -176,6 +225,24 @@ impl ComposerHost for App {
     fn composer_shift_held(&self) -> bool {
         *self.kernel.slots.get(&crate::attachments::SHIFT_HELD)
     }
+    fn composer_alt_held(&self) -> bool {
+        *self.kernel.slots.get(&crate::attachments::ALT_HELD)
+    }
+    fn composer_active_attachment(&self) -> Option<String> {
+        crate::mentions::active(self).and_then(|id| id.strip_prefix("attachment:").map(str::to_owned))
+    }
+    fn composer_mention_attachment(&mut self, key: &str, tx: &mut Tx) {
+        let pairs = composer_attachment_pairs(self);
+        let labels = crate::mentions::attachment_mention_labels(&pairs, &self.composer);
+        let Some(label) = labels.get(key) else { return };
+        let range = crate::mentions::query(self)
+            .and_then(|q| crate::mentions::active_mention_range(&self.composer, &q));
+        crate::mentions::insert_attachment_mention(&mut self.composer, key, label, range);
+        self.suggest(crate::suggestions::machine::Event::Close, tx);
+        self.suggest_edited();
+        self.composer.focused = true;
+        tx.instant();
+    }
     fn composer_stop(&mut self, tx: &mut Tx) {
         crate::stop::press(self, tx);
     }
@@ -183,21 +250,120 @@ impl ComposerHost for App {
         &self.composer_ext.attach.files
     }
     fn composer_remove_attachment(&mut self, id: &str) {
+        let removed_keys: Vec<String> = self
+            .composer_ext
+            .attach
+            .files
+            .iter()
+            .filter(|f| crate::attachments::identity(f) == id)
+            .map(opencode_kit::prompt::inline_attachment_key)
+            .collect();
         self.composer_ext.attach.files.retain(|f| crate::attachments::identity(f) != id);
+        for key in removed_keys {
+            crate::mentions::demote_attachment_pills(&mut self.composer, &key);
+        }
+        self.kernel.slots.get_mut(&crate::mentions::MENTIONS).invalidate_cache();
         self.suggest_edited();
     }
     fn composer_paste_attachment(&mut self, a: Attachment) -> bool {
-        if !self.composer_ext.attach.add(a) {
-            crate::status_toast::say(self, t!("prompt.toast.attachmentDuplicate.title"), "");
+        let is_image = a.mime.starts_with("image/");
+        let should_mention = is_image && !self.composer_shell_mode();
+        let existing_key = self
+            .composer_ext
+            .attach
+            .files
+            .iter()
+            .find(|f| f.bytes == a.bytes && f.media == a.media)
+            .map(opencode_kit::prompt::inline_attachment_key);
+        let att_key = if let Some(key) = existing_key {
+            if !should_mention {
+                crate::status_toast::say(self, t!("prompt.toast.attachmentDuplicate.title"), "");
+            }
+            Some(key)
+        } else {
+            let key = opencode_kit::prompt::inline_attachment_key(&a);
+            self.composer_ext.attach.files.push(a);
+            Some(key)
+        };
+        if should_mention
+            && let Some(key) = att_key
+        {
+            let pairs = composer_attachment_pairs(self);
+            let labels = crate::mentions::attachment_mention_labels(&pairs, &self.composer);
+            if let Some(label) = labels.get(&key) {
+                crate::mentions::insert_attachment_mention(&mut self.composer, &key, label, None);
+            }
         }
+        self.kernel.slots.get_mut(&crate::mentions::MENTIONS).invalidate_cache();
         self.suggest_edited();
         true
     }
     fn composer_paste_files(&mut self, files: &[std::path::PathBuf]) -> bool {
+        let normal = !self.composer_shell_mode();
         for path in files {
+            let before_inline = self.composer_ext.attach.files.len();
+            let before_paths = self.composer_ext.attach.paths.len();
+            let is_image_ext = crate::attachments::native_mime(path).is_some_and(|m| m.starts_with("image/"));
+            let path_str = path.to_string_lossy().into_owned();
+            let normalized: std::path::PathBuf = path.components().collect();
+            let norm_str = normalized.to_string_lossy();
+            let existing_dir = self
+                .composer_ext
+                .attach
+                .paths
+                .iter()
+                .any(|p| (p.path == path_str || p.path == norm_str.as_ref()) && p.mime == opencode_kit::prompt::DIRECTORY_MIME);
+            let existing_image_path_key = self
+                .composer_ext
+                .attach
+                .paths
+                .iter()
+                .find(|p| p.path == path_str && p.mime.starts_with("image/"))
+                .map(|p| opencode_kit::prompt::path_attachment_key(&p.path));
             self.attach_path(path);
+            let added_image_key = if self.composer_ext.attach.files.len() > before_inline {
+                self.composer_ext
+                    .attach
+                    .files
+                    .last()
+                    .filter(|f| f.mime.starts_with("image/"))
+                    .map(opencode_kit::prompt::inline_attachment_key)
+            } else if self.composer_ext.attach.paths.len() > before_paths {
+                self.composer_ext
+                    .attach
+                    .paths
+                    .last()
+                    .filter(|p| p.mime.starts_with("image/"))
+                    .map(|p| opencode_kit::prompt::path_attachment_key(&p.path))
+            } else if is_image_ext && !existing_dir {
+                existing_image_path_key.or_else(|| {
+                    let name = crate::attachments::name_of(path);
+                    self.composer_ext
+                        .attach
+                        .files
+                        .iter()
+                        .find(|f| f.name == name && f.mime.starts_with("image/"))
+                        .map(opencode_kit::prompt::inline_attachment_key)
+                })
+            } else {
+                None
+            };
+            if normal
+                && let Some(key) = added_image_key
+            {
+                let pairs = composer_attachment_pairs(self);
+                let labels = crate::mentions::attachment_mention_labels(&pairs, &self.composer);
+                if let Some(label) = labels.get(&key) {
+                    crate::mentions::insert_attachment_mention(&mut self.composer, &key, label, None);
+                }
+            }
         }
+        self.kernel.slots.get_mut(&crate::mentions::MENTIONS).invalidate_cache();
         true
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    fn composer_request_paste(&mut self, tx: &mut Tx) {
+        crate::type_to_compose::request_paste_menu(self, tx);
     }
     fn composer_pick_attachment(&mut self, tx: &mut Tx) {
         self.pick_attachment(tx);
@@ -207,6 +373,8 @@ impl ComposerHost for App {
     }
     fn composer_remove_path_attachment(&mut self, path: &str) {
         self.composer_ext.attach.paths.retain(|f| f.path != path);
+        crate::mentions::demote_attachment_pills(&mut self.composer, &opencode_kit::prompt::path_attachment_key(path));
+        self.kernel.slots.get_mut(&crate::mentions::MENTIONS).invalidate_cache();
         self.suggest_edited();
     }
     fn composer_uploading(&self) -> Vec<(String, String, u32)> {
@@ -275,6 +443,8 @@ impl ComposerHost for App {
         self.kernel.slots.get(&crate::suggestions::SUGGEST).state.held_height()
     }
     fn composer_on_change(&mut self, tx: &mut Tx) {
+        tx.follow_edge();
+        crate::dictation::dismiss_error(self);
         crate::plugin_host::services::composer_state::on_composer_edit(self);
         crate::tab_hints::cancel(self, tx);
         if self.composer_typed() {
@@ -321,6 +491,7 @@ impl ComposerHost for App {
             || self.suggest_key(ev, tx)
             || self.add_key(ev, tx)
             || self.draft_location_key(ev, tx)
+            || crate::knobs::open_key(self, ev, tx)
             || crate::subagents::reply::esc(self, ev, tx)
             || self.queue_edit_key(ev, tx)
             || crate::stop::key(self, ev, tx)
@@ -343,6 +514,14 @@ impl ComposerHost for App {
         if crate::keys::global(self, ev, tx) {
             return true;
         }
+        // The prompt keeps ⌘Z and ⇧⌘Z while it has typing to undo or redo; past that they reach
+        // the archives, as they would with nothing focused.
+        if let Some(redo) = crate::undo::undo_chord(ev) {
+            let (undos, redos) = self.composer.history_len();
+            if (if redo { redos } else { undos }) == 0 && !self.composer.is_composing() && crate::undo::key(self, ev, tx) {
+                return true;
+            }
+        }
         if crate::keymap::Bind::SubmitFirst.matches_tx(ev, tx) {
             if !tx.key_repeat() {
                 self.submit_mode(crate::send::SubmitMode::QueueFirst, tx);
@@ -361,7 +540,15 @@ impl ComposerHost for App {
             }
             return true;
         }
-        self.shortcut(ev, tx) || self.picker_key(ev, tx) || self.history_key(ev, tx)
+        if self.shortcut(ev, tx) || self.picker_key(ev, tx) || self.history_key(ev, tx) {
+            return true;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if crate::type_to_compose::is_paste_key(ev) {
+            crate::type_to_compose::request_paste_focused(self, tx);
+            return true;
+        }
+        false
     }
 }
 
@@ -370,31 +557,26 @@ impl ComposerHost for App {
 fn toolbar_items(s: &App, p: &Pal, scope: &str, queues: bool) -> Vec<El> {
     let selected = s.selection();
     let model = selected.model;
-    let effort = if model.variant.is_empty() {
+    let effort = if model::is_default_effort(&model.variant) {
         t!("common.default").into()
     } else {
-        model::capitalize(&model.variant)
+        model::effort_label(&model.variant)
     };
-    let agent = (s.settings.show_agent || s.subagent_page().is_some()).then(|| model::capitalize(&selected.agent));
-    let model_name = s.composer_ext.pickers.composer_model_name(&model);
+    let agent = s.picker_show_agent().then(|| model::capitalize(&selected.agent));
+    let model_name = s.composer_ext.pickers.model_name(&model);
     let provider = s.composer_ext.pickers.provider_label(&model);
-    // What the model's button measures to: the provider, its slash's 6 pt either side, the name.
-    let model_label = match &provider {
-        Some(provider) => format!("{provider} / {model_name}"),
-        None => model_name.clone(),
-    };
+    // What the model's button measures to: the provider, its slash's 6 pt either side, the name,
+    // or the glyph and path ⌘⇧K › Composer chrome picks.
+    let model_w = session_view::pickers::view::model_label_w(&s.diag.knobs, &model, provider.as_deref(), &model_name, |w| narrow::text_w(w, UI));
     let mic = crate::dictation::toolbar(s, p);
     let dictating = crate::dictation::is_active(s);
     // Desktop's `Default` shows only under the pointer and otherwise keeps its room past the
     // row's end, which scrolls (`editor.tsx`, `overflow-x-auto`): it folds nothing. The row folds as
     // if it weren't there, and it shows where it fits without folding anything.
     let default_effort = model.variant.is_empty() || model.variant == "default";
-    // The speed's button, after the effort's and folded with it; none at the standard speed
-    // (`editor.tsx`, opencode#65749).
-    let speed = s.speed_shown().then(|| model::capitalize(&s.picker_current(Kind::Speed)));
     let badge = session_view::pickers::view::model_trigger_badge(s, &model.key());
     let badge_text = badge.as_ref().map(|(l, _)| l.as_str());
-    let fold_with = |effort: Option<&str>| folds(s, scope, agent.as_deref(), &model_label, badge_text, [effort, speed.as_deref()], mic.is_some(), dictating);
+    let fold_with = |effort: Option<&str>| folds(s, scope, agent.as_deref(), model_w, badge_text, effort, mic.is_some(), dictating);
     let fold = fold_with(s.has_effort().then_some(effort.as_str()).filter(|_| !default_effort));
     let effort_shows = s.has_effort() && fold.effort && (!default_effort || fold_with(Some(effort.as_str())) == fold);
     let agent = agent.and_then(|name| match fold.agent {
@@ -405,12 +587,9 @@ fn toolbar_items(s: &App, p: &Pal, scope: &str, queues: bool) -> Vec<El> {
     let hidden = |el: El| crate::add_menu::shell_hidden(s, el);
     let mut out = vec![crate::add_menu::trigger(s, p)];
     out.extend(agent.map(hidden));
-    out.push(hidden(session_view::pickers::view::model_trigger(s, p, provider.as_deref(), &model_name, badge.as_ref().map(|(l, d)| (l.as_str(), *d)), fold.chevrons).shrink().min_w(0.0)));
+    out.push(hidden(session_view::pickers::view::model_trigger(s, p, &model, provider.as_deref(), &model_name, badge.as_ref().map(|(l, d)| (l.as_str(), *d)), fold.chevrons).shrink().min_w(0.0)));
     if effort_shows {
         out.push(hidden(session_view::pickers::view::effort_trigger(s, p, &model.variant, fold.chevrons)));
-    }
-    if speed.is_some() && fold.effort {
-        out.push(hidden(session_view::pickers::view::speed_trigger(s, p, fold.chevrons)));
     }
     // Shell mode has no other delivery, and its Exit stands where that hint would.
     let actions = if s.kernel.slots.get(&crate::add_menu::ADD_MENU).shell() {
@@ -423,10 +602,7 @@ fn toolbar_items(s: &App, p: &Pal, scope: &str, queues: bool) -> Vec<El> {
         let has_queue = !editing
             && matches!(&*s.route, Route::Session { id, .. } if !crate::queue::rows(s, id).is_empty());
         (queues || editing)
-            .then(|| {
-                let room = rune::memo::layout_size("room").map_or(f32::INFINITY, |[w, _]| w);
-                crate::queue::alternate_hint::<App>(p, room, s.layout.narrow.sm(), steer, has_queue)
-            })
+            .then(|| crate::queue::alternate_hint_for_room::<App>(p, "room", s.layout.narrow.sm(), steer, has_queue))
             .flatten()
     };
     out.push(spacer().key("room").h(28.0).min_w(0.0).justify_end().center_y().children(actions));
@@ -443,43 +619,62 @@ fn folds(
     s: &App,
     scope: &str,
     agent: Option<&str>,
-    model: &str,
+    // The model's label's `[no_chevron, chevron]` widths (`model_label_w`).
+    model_w: [f32; 2],
     badge: Option<&str>,
-    // The effort's and the speed's labels, which fold together.
-    after: [Option<&str>; 2],
+    effort: Option<&str>,
     mic: bool,
     dictating: bool,
 ) -> narrow::Toolbar {
-    let room = rune::memo::layout_with(&super::header::scoped(scope, "composer"), |r| r[2] - 16.0);
+    // Pre-measure every toolbar label once so building the 7-entry fold table is pure arithmetic.
+    let shell_w = s.kernel.slots.get(&crate::add_menu::ADD_MENU).shell().then(|| {
+        // Exit and its keys (from 640 wide), 6 in and 6 apart, and 10 before Send.
+        let keys = if s.layout.narrow.sm() { 6.0 + narrow::text_w(t!("common.key.esc"), UI_SMALL) + 8.0 } else { 0.0 };
+        narrow::text_w(t!("ui.promptInput.exitShell"), UI_MED) + keys + 12.0 + 10.0
+    });
+    let agent_w = agent.map(|name| narrow::text_w(name, UI));
+    let badge_w = badge.map_or(0.0, |b| 4.0 + 8.0 + narrow::text_w(b, session_view::pickers::view::TRIGGER_BADGE));
+    let model_w = model_w.map(|w| w + badge_w);
+    let effort_w = effort.map(|e| narrow::text_w(e, UI));
+    let picker_chevrons = session_view::pickers::view::caret_for(&s.diag.knobs, Kind::Model, true).takes_room();
     // A ghost button: 11 in, then the chevron 4 after the label and 7 from the end, or 11.
-    let label = |text: &str, chevron: bool| 11.0 + narrow::text_w(text, UI) + if chevron { 27.0 } else { 11.0 };
+    let chip = |text_w: f32, chevron: bool| 11.0 + text_w + if chevron { 27.0 } else { 11.0 };
     let need = |k: usize| {
         let t = narrow::Toolbar::after(k);
+        let picker_chev = t.chevrons && picker_chevrons;
         // The add button and its 2 pt margin, the room, and Send.
-        let mut items = vec![30.0, 0.0, 28.0];
-        if s.kernel.slots.get(&crate::add_menu::ADD_MENU).shell() {
-            // Exit and its keys (from 640 wide), 6 in and 6 apart, and 10 before Send.
-            let keys = if s.layout.narrow.sm() { 6.0 + narrow::text_w(t!("common.key.esc"), UI_SMALL) + 8.0 } else { 0.0 };
-            items.push(narrow::text_w(t!("ui.promptInput.exitShell"), UI_MED) + keys + 12.0 + 10.0);
+        let (mut sum, mut count) = (30.0 + 0.0 + 28.0_f32, 3usize);
+        let mut push = |w: f32| {
+            sum += w;
+            count += 1;
+        };
+        if let Some(w) = shell_w {
+            push(w);
         }
         if mic && (t.mic || dictating) {
-            items.push(28.0);
+            push(28.0);
         }
-        match (agent, t.agent) {
-            (Some(name), Agent::Name) => items.push(label(name, t.chevrons)),
-            (Some(_), Agent::Icon) => items.push(28.0),
+        match (agent_w, t.agent) {
+            (Some(w), Agent::Name) => push(chip(w, picker_chev)),
+            (Some(_), Agent::Icon) => push(28.0),
             _ => {}
         }
-        // The slash takes its 6 pt either side, a little more than the spaces measured.
-        let badge_w = badge.map_or(0.0, |b| 4.0 + 8.0 + narrow::text_w(b, session_view::pickers::view::TRIGGER_BADGE));
-        let whole = label(model, t.chevrons) + if model.contains(" / ") { 4.0 } else { 0.0 } + badge_w;
-        items.push(if t.model_whole { whole } else { whole.min(narrow::MODEL_FLOOR) });
-        if t.effort {
-            items.extend(after.iter().flatten().map(|name| label(name, t.chevrons)));
+        let whole = chip(model_w[usize::from(picker_chev)], picker_chev);
+        push(if t.model_whole { whole } else { whole.min(narrow::MODEL_FLOOR) });
+        if let Some(w) = effort_w.filter(|_| t.effort) {
+            push(chip(w, picker_chev));
         }
-        items.iter().sum::<f32>() + 2.0 * (items.len() - 1) as f32
+        sum + 2.0 * (count - 1) as f32
     };
-    narrow::Toolbar::after(narrow::steps(room, narrow::Toolbar::FOLDS, need))
+    // Compare against the 7 fold thresholds inside `layout_with` so continuous pane-resize drags
+    // return an unchanged step `0..=6` instead of a raw width, avoiding per-pixel `composer-dock`
+    // invalidations and extra Rune layout-convergence view passes (`PASSES = 2`).
+    let needs: [f32; narrow::Toolbar::FOLDS + 1] = std::array::from_fn(need);
+    let step = rune::memo::layout_with(&super::header::scoped(scope, "composer"), move |r| {
+        narrow::steps(Some(r[2] - 16.0), narrow::Toolbar::FOLDS, |k| needs[k])
+    })
+    .unwrap_or(0);
+    narrow::Toolbar::after(step)
 }
 
 fn agent_icon(s: &App, p: &Pal, name: &str) -> El {

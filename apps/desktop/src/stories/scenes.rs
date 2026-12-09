@@ -3,7 +3,8 @@ use opencode_kit::model::Message;
 use crate::{App, Route};
 
 pub(crate) fn open_scene(s: &mut App) {
-    let id = s.fixture_run.fixture["open"].as_str().map(str::to_owned).or_else(|| s.sessions.first().map(|x| x.id.clone()));
+    opencode_ui::readability::reset_table_look();
+    let id = s.fixture_run.fixture["open"].as_str().map(str::to_owned).or_else(|| s.sessions.first().map(|x| x.id.to_string()));
     if let Some(id) = id {
         *s.route = Route::here(id.clone());
     }
@@ -14,7 +15,7 @@ pub(crate) fn busy_scene(s: &mut App) {
     s.finish_stream();
     if let Route::Session { id, .. } = (*s.route).clone() {
         if let Some(Message::Assistant(a)) = s.transcripts.get_mut(&id).and_then(|t| t.messages.last_mut()) {
-            a.completed = None;
+            a.completed = None.into();
         }
         s.running.insert(id);
     }
@@ -82,6 +83,14 @@ rune_register::register!(SCENE_LIST: Scene = [
     }),
     // The open session's turn still running, so Enter steers and ⌘⏎ queues.
     ("busy", busy_scene),
+    // New Navigation with the open session's turn running: its row's radar and the Running shelf.
+    ("new-navigation-busy", |s| {
+        busy_scene(s);
+        side_tabs(s);
+        s.settings.new_navigation.enabled = true;
+        s.settings.new_navigation.mode = crate::settings::new_navigation::NavMode::Sessions;
+        s.settings.new_navigation.running_at_bottom = true;
+    }),
     // Running turn with two active subagents so Working sits above the floating subagents pill.
     ("busy-subagents", |s| {
         busy_scene(s);
@@ -90,10 +99,10 @@ rune_register::register!(SCENE_LIST: Scene = [
         for (k, title) in [(1, "Audit timeline motion"), (2, "Check scroll anchoring")] {
             let id = format!("ses_busy_sub_{k}");
             s.sessions.push(opencode_kit::model::SessionInfo {
-                id: id.clone(),
+                id: id.as_str().into(),
                 title: title.into(),
-                directory: dir.clone(),
-                parent: Some(parent.clone()),
+                directory: opencode_kit::model::intern_directory(&dir),
+                parent: Some(Box::from(parent.as_str())),
                 updated: *s.now_ms - (k as i64) * 1000,
                 ..Default::default()
             });
@@ -109,7 +118,7 @@ rune_register::register!(SCENE_LIST: Scene = [
         let dir = (*s.default_dir).clone();
         for (k, title) in [(1, "Audit timeline motion"), (2, "Check scroll anchoring")] {
             let id = format!("ses_waiting_sub_{k}");
-            s.sessions.push(opencode_kit::model::SessionInfo { id: id.clone(), title: title.into(), directory: dir.clone(), parent: Some(parent.clone()), updated: *s.now_ms - (k as i64) * 1000, ..Default::default() });
+            s.sessions.push(opencode_kit::model::SessionInfo { id: id.as_str().into(), title: title.into(), directory: opencode_kit::model::intern_directory(&dir), parent: Some(Box::from(parent.as_str())), updated: *s.now_ms - (k as i64) * 1000, ..Default::default() });
             s.running.insert(id);
         }
     }),
@@ -203,7 +212,7 @@ rune_register::register!(SCENE_LIST: Scene = [
         side_tabs(s);
         s.settings.sidebar_organize = crate::settings::Organize::Recent;
         let server = crate::servers::runtime::active(s).as_str().to_owned();
-        let ids: Vec<String> = s.sessions.iter().filter(|i| i.parent.is_none()).skip(2).take(2).map(|i| i.id.clone()).collect();
+        let ids: Vec<String> = s.sessions.iter().filter(|i| i.parent.is_none()).skip(2).take(2).map(|i| i.id.to_string()).collect();
         for id in ids {
             s.project_state.recent.pin(crate::view::sidebar::state::key(&server, &id));
         }

@@ -7,7 +7,7 @@ mod link_tip_stories;
 mod markdown_stories;
 mod stories;
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use opencode_kernel::{Feature, KernelBuilder, Slot};
@@ -211,8 +211,83 @@ impl FilesHost for App {
         self.kernel.slots.get(&crate::panels::SIDE).focus.is_focused()
     }
 
+    fn visibility_stamp(&self) -> Option<u64> { reply::visibility_stamp(self) }
     fn active_file_tab(&self) -> Option<(String, Option<String>)> {
         App::active_file_tab(self)
+    }
+
+    fn visible_file_tabs(&self) -> Vec<(String, String)> {
+        let Some(view_sid) = self.active_session_id() else {
+            return Vec::new();
+        };
+        let panel_sid = self.panel_root(view_sid);
+        let side = self.kernel.slots.get(&crate::panels::SIDE);
+        let Some(st) = side.sessions.get(panel_sid) else {
+            return Vec::new();
+        };
+        let tabs = &st.tab_state.tabs;
+        let is_concrete_file = |k: &str| k.strip_prefix("file:").and_then(data::file_tab_path);
+        if !tabs.all.iter().any(|k| is_concrete_file(k).is_some()) {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let push_key = |out: &mut Vec<(String, String)>, key: &str| {
+            if let Some(path) = is_concrete_file(key)
+                && !out.iter().any(|(_, p)| p == &path)
+            {
+                out.push((view_sid.to_owned(), path));
+            }
+        };
+        if self.narrow() {
+            if self.narrow_view().starts_with("file") {
+                let browsing = self
+                    .kernel
+                    .slots
+                    .get(&FILES)
+                    .sessions
+                    .get(view_sid)
+                    .is_some_and(|w| w.narrow == crate::files::narrow::NarrowFiles::Browse);
+                if !browsing {
+                    let selected = tabs
+                        .active
+                        .as_deref()
+                        .filter(|k| is_concrete_file(k).is_some() && tabs.all.iter().any(|t| t == k))
+                        .or_else(|| tabs.all.iter().map(String::as_str).find(|k| is_concrete_file(k).is_some()));
+                    if let Some(key) = selected {
+                        push_key(&mut out, key);
+                    }
+                }
+            }
+            return out;
+        }
+        let pane_tab = |pane: SessionPane| {
+            crate::panels::tabs::session_pane_tab(tabs, pane)
+                .filter(|k| tabs.all.iter().any(|t| t == k))
+                .or_else(|| {
+                    (pane != SessionPane::Side).then(|| {
+                        tabs.all
+                            .iter()
+                            .map(String::as_str)
+                            .find(|k| crate::panels::tabs::session_tab_pane(tabs, k) == pane)
+                    })?
+                })
+        };
+        if self.side_open() || self.fixture_run.stage.is_some() {
+            if let Some((sid, Some(path))) = self.active_file_tab() {
+                out.push((sid, path));
+            }
+            for pane in [SessionPane::Side, SessionPane::Split] {
+                if let Some(key) = pane_tab(pane) {
+                    push_key(&mut out, key);
+                }
+            }
+        }
+        if self.bottom_open()
+            && let Some(key) = pane_tab(SessionPane::Bottom)
+        {
+            push_key(&mut out, key);
+        }
+        out
     }
 
     fn files_tree_shown_session(&self) -> Option<String> {
@@ -222,19 +297,25 @@ impl FilesHost for App {
             }
             let sid = self.active_session_id()?;
             let ws = self.kernel.slots.get(&FILES).sessions.get(sid);
-            let (opened, active) = self.session_open_file_tabs(sid);
-            let has_selected = active
-                .as_deref()
-                .is_some_and(|act| opened.iter().any(|id| id == act))
-                || !opened.is_empty();
+            let side = self.kernel.slots.get(&crate::panels::SIDE);
+            let has_open_file = side.sessions.get(self.panel_root(sid)).is_some_and(|st| {
+                st.tab_state
+                    .tabs
+                    .all
+                    .iter()
+                    .filter_map(|k| k.strip_prefix("file:"))
+                    .any(|id| id != data::OPEN_TAB_ID)
+            });
             let browsing = ws.is_some_and(|w| w.narrow == crate::files::narrow::NarrowFiles::Browse)
-                || !has_selected;
+                || !has_open_file;
             return browsing.then(|| sid.to_owned());
         }
         let (sid, path) = self.active_file_tab()?;
+        if path.is_none() {
+            return Some(sid);
+        }
         let pane_w = crate::plugin_host::native::sidebar::current_panel_width(self);
-        let opened = self.workspace_panes.panel_sidebar.is_opened(pane_w) || path.is_none();
-        opened.then_some(sid)
+        self.workspace_panes.panel_sidebar.is_opened(pane_w).then_some(sid)
     }
 
     fn session_open_file_tabs(&self, sid: &str) -> (Vec<String>, Option<String>) {
@@ -396,12 +477,103 @@ impl FilesHost for App {
     }
 }
 
+/// `true` when non-`file:` tab `plugin:tab_id` (present in `stored.all`) is guaranteed to appear
+/// in `resolve_side_region().strip`, skipping `surfaces_version()`.
+fn active_non_file_tab_listed(
+    app: &App, plugins: &crate::plugin_host::PluginHost, other: &crate::plugin_host::Plugin,
+    plugin: &str, tab_id: &str, view_sid: &str, stored: &crate::panels::SessionTabs,
+) -> bool {
+    use std::hash::{Hash, Hasher};
+    use crate::plugin_host::ui::{panel_cache::{ListedKeyRef, deps_may_reenter}, surfaces::stamp_surface_deps};
+    #[cfg(not(target_arch = "wasm32"))]
+    if other.half.is_builtin(crate::surfaces::browser::PLUGIN) && plugins.mcp_calls.borrow().is_empty()
+        && other.adopted_script().is_some()
+        && let Ok(id) = tab_id.parse::<u64>()
+        && rune::Tracked::untracked(&app.workspace_panes.browser).host.tab(id).is_some()
+        && !crate::plugin_host::native::embeds::is_embed_tab(app, id)
+    { return true; }
+    let (mut list_panels, mut list_len, mut open_buf, mut open_len) = ([([0u8; 64], 0usize); 4], 0usize, [""; 32], 0usize);
+    {
+        let c = other.half.contribs.borrow();
+        if c.panels.iter().any(|p| p.spec.id == tab_id && p.f("list").is_none() && p.f("enabled").is_none() && p.spec.enabled != Some(false)) { return true; }
+        if c.panels.iter().any(|p| p.f("list").is_none() && p.spec.id == tab_id) { return false; }
+        for q in c.panels.iter().filter(|q| q.f("list").is_some() && q.f("enabled").is_none() && q.spec.enabled != Some(false)) {
+            let b = q.spec.id.as_bytes();
+            if list_len == list_panels.len() || b.len() > 64 { return false; }
+            list_panels[list_len].0[..b.len()].copy_from_slice(b);
+            list_panels[list_len].1 = b.len();
+            list_len += 1;
+        }
+        if list_len == 0 { return false; }
+        for k in &stored.all {
+            let Some(kid) = k.strip_prefix(plugin).and_then(|r| r.strip_prefix(':')) else { continue };
+            if c.panels.iter().any(|q| q.f("list").is_none() && q.spec.id == kid) { continue; }
+            if open_len == open_buf.len() { return false; }
+            open_buf[open_len] = kid;
+            open_len += 1;
+        }
+    }
+    let Some(script) = other.adopted_script() else { return false };
+    let mut h = std::hash::DefaultHasher::new();
+    (other.half.surface_version(Some(script)), &open_buf[..open_len]).hash(&mut h);
+    let (asked, map) = (h.finish(), plugins.panel_listed.borrow());
+    list_panels[..list_len].iter().any(|(buf, len)| {
+        std::str::from_utf8(&buf[..*len]).ok().and_then(|pid| map.get(&(plugin, pid, view_sid) as &dyn ListedKeyRef)).is_some_and(|e| {
+            e.asked == asked && !deps_may_reenter(&e.reads) && stamp_surface_deps(app, plugins, &e.reads) == e.read
+                && e.tabs.iter().any(|t| t.instance == tab_id)
+        })
+    })
+}
+
 impl App {
     /// Returns `(session_id, Some(file_path) | None /* file:open */)` when a `file:*` tab is active & visible:
     /// the routed session, which the tab draws for (a subagent on its root's strip).
     pub fn active_file_tab(&self) -> Option<(String, Option<String>)> {
         if !(self.side_open() || self.fixture_run.stage.is_some()) {
             return None;
+        }
+        let view_sid = self.active_session_id()?;
+        let plugins = rune::Tracked::untracked(&self.plugins);
+        let (_, fp) = plugins.running().find(|(_, p)| p.manifest.id == "file")?;
+        let (no_panels, all_list, builtin_main_list) = {
+            let c = fp.half.contribs.borrow();
+            let all_list = c.panels.iter().all(|p| p.f("list").is_some());
+            let builtin_main = fp.half.is_builtin("file")
+                && c.panels.len() == 1
+                && c.panels[0].spec.id == "main"
+                && c.panels[0].f("list").is_some()
+                && c.panels[0].f("enabled").is_none()
+                && c.panels[0].spec.enabled != Some(false);
+            (c.panels.is_empty(), all_list, builtin_main)
+        };
+        if no_panels || (all_list && fp.adopted_script().is_none()) {
+            return None;
+        }
+        let panel_sid = self.panel_root(view_sid);
+        let side = self.kernel.slots.get(&crate::panels::SIDE);
+        let stored = side.sessions.get(panel_sid).map(|st| &st.tab_state.tabs);
+        if all_list && stored.is_none_or(|s| !s.all.iter().any(|k| k.starts_with("file:"))) {
+            return None;
+        }
+        if let Some(stored) = stored
+            && let Some(act) = stored.active.as_deref()
+            && stored.all.iter().any(|k| k == act)
+        {
+            if let Some(id) = act.strip_prefix("file:") {
+                if builtin_main_list {
+                    if id == data::OPEN_TAB_ID {
+                        return Some((view_sid.to_owned(), None));
+                    }
+                    if let Some(path) = data::file_tab_path(id) {
+                        return Some((view_sid.to_owned(), Some(path)));
+                    }
+                }
+            } else if let Some((plugin, tab_id)) = act.split_once(':')
+                && let Some((_, other)) = plugins.running().find(|(_, p)| p.manifest.id == plugin)
+                && active_non_file_tab_listed(self, plugins, other, plugin, tab_id, view_sid, stored)
+            {
+                return None;
+            }
         }
         let reg = self.resolve_side_region()?;
         let act = reg.active.as_deref()?;
@@ -539,7 +711,9 @@ impl App {
         let dir = link_directory(self, &sid);
         let home = FilesHost::home_directory(self).into_owned();
         match crate::files::links::classify(trimmed, "", &dir, &home) {
-            crate::files::links::Link::Inside { path, lines, .. } | crate::files::links::Link::Skill { path, lines } => {
+            crate::files::links::Link::Inside { path, lines, .. }
+            | crate::files::links::Link::Skill { path, lines }
+            | crate::files::links::Link::Machine { path, lines } => {
                 self.open_workspace_file_source(&sid, &path, false, lines, true, tx);
             }
             crate::files::links::Link::Web(url) => {
@@ -570,7 +744,7 @@ impl App {
         open_link(self, sid, from, href, tx);
     }
 
-    pub fn reply_code_links(&self, body: &str, live: bool) -> Option<Rc<HashSet<String>>> {
+    pub fn reply_code_links(&self, body: &str, live: bool) -> Option<Rc<HashMap<String, Option<String>>>> {
         reply_code_links(self, body, live)
     }
 

@@ -6,7 +6,10 @@
 const plugin = require("@opencode/plugin");
 const limits = require("./limits");
 const machine = require("./machine");
-const view = require("./view");
+let _view = null;
+function getView() {
+    return _view || (_view = require("./view.js"));
+}
 
 // Canonical palette slot matching the former `commands::order::USAGE_VIEW`.
 const PALETTE_ORDER = 560;
@@ -62,7 +65,7 @@ module.exports = plugin.defineWindow((ctx) => {
                     const reached = left <= 0;
                     const label = reached
                         ? I18n.T("usage.budget.reached")
-                        : I18n.T("usage.budget.left", { amount: view.money(I18n, left, false) });
+                        : I18n.T("usage.budget.left", { amount: limits.money(I18n, left, false) });
                     badges.push({
                         providerId: m.providerId,
                         modelId: m.modelId,
@@ -342,7 +345,8 @@ module.exports = plugin.defineWindow((ctx) => {
             title: I18n.T("command.usage.view"),
             description: I18n.T("command.usage.view.description"),
             order: PALETTE_ORDER,
-            enabled: () => Composer.Active(),
+            slash: { name: "usage" },
+            enabled: () => Composer.Active() || Server.IsLive(),
             run: () => {
                 openDialog();
             },
@@ -392,7 +396,7 @@ module.exports = plugin.defineWindow((ctx) => {
                         : "";
 
                 return v.Memo("usage-dialog-body", memoVersion, () => {
-                    return view.render(I18n, load, model, credits, nowMs, {
+                    return getView().render(I18n, load, model, credits, nowMs, {
                         onRetry: retry,
                         onSwitch: () => {
                             closeState();
