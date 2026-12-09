@@ -1,0 +1,15 @@
+[package]
+name = "opencode-feature-matter-supervisor"
+version = "0.0.1"
+description = "Matter supervisor feature crate for OpenCode (Rune)"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+opencode-i18n = { path = "../../crates/opencode-i18n" }
+opencode-kernel = { path = "../../crates/opencode-kernel" }
+rune.workspace = true
+
+[lints]
+workspace = true

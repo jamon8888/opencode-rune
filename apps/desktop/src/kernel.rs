@@ -150,6 +150,7 @@ pub fn build() -> Kernel<App> {
     b.with_feature(&crate::tabs::snooze::SnoozeFeature);
     b.with_feature(&crate::tabs::strip_motion::StripMotionFeature);
     b.with_feature(&crate::shell::navigation::NewNavigationFeature);
+    b.with_feature(&crate::surfaces::matter_supervisor::MatterSupervisorFeature);
     b.with_feature(&crate::plugin_host::PluginHostFeature);
     b.register_overlay(
         OverlayRegistration::<App>::new("overlay.pickers")

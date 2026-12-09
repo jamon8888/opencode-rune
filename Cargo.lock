@@ -3187,6 +3187,7 @@ dependencies = [
  "opencode-feature-find",
  "opencode-feature-history",
  "opencode-feature-inbox",
+ "opencode-feature-matter-supervisor",
  "opencode-feature-mcp",
  "opencode-feature-mentions",
  "opencode-feature-narrow",
@@ -3412,6 +3413,15 @@ dependencies = [
  "rune-kit",
  "rune-theme-opencode",
  "serde_json",
+]
+
+[[package]]
+name = "opencode-feature-matter-supervisor"
+version = "0.0.1"
+dependencies = [
+ "opencode-i18n",
+ "opencode-kernel",
+ "rune",
 ]
 
 [[package]]
