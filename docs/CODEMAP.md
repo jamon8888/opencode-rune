@@ -1,5 +1,5 @@
-<!-- codemap:fingerprint:1031e667ac1cef237dc6888eb647bda93d328102414654b84cc96451c3bcafc7 -->
-# Code map — integration
+<!-- codemap:fingerprint:922d2789c88721ab6c845c95c721b2cfc61b97aa04b2b6f43b1e53bdef06f51b -->
+# Code map — ps21-egress-gate
 
 > **Generated file.** Rebuilt from the working tree and the basemind index by
 > `codemap.sh generate`. Do not edit by hand. The Orca automation
@@ -16,8 +16,8 @@
 
 ## Repository at a glance
 
-- **Files:** 1810 · **Lines:** 526410 · **Bytes:** 21778746
-- **Working tree:** 0 non-clean path(s)
+- **Files:** 1828 · **Lines:** 527526 · **Bytes:** 21842173
+- **Working tree:** 2 non-clean path(s)
 - **HTTP routes:** 0 across 0 files ()
 
 ### Languages
@@ -25,9 +25,9 @@
 | Language | Files | Lines | Bytes |
 |---|---:|---:|---:|
 | rust | 1596 | 467778 | 19448483 |
-| javascript | 112 | 34432 | 1295909 |
+| javascript | 120 | 35020 | 1326623 |
 | typescript | 16 | 13597 | 560997 |
-| bash | 57 | 6241 | 280184 |
+| bash | 67 | 6769 | 312897 |
 | powershell | 15 | 1996 | 93433 |
 | python | 9 | 1840 | 79634 |
 | wgsl | 3 | 343 | 12829 |
@@ -44,9 +44,9 @@
 | `plugins` | 83 | 38488 | javascript |
 | `scripts` | 38 | 6622 | javascript |
 | `.github` | 22 | 4018 | bash |
+| `prototypes` | 21 | 1370 | javascript |
 | `perf` | 6 | 750 | typescript |
 | `docs` | 1 | 717 | javascript |
-| `prototypes` | 3 | 254 | javascript |
 
 ### Build manifests
 
@@ -104,7 +104,7 @@
 | Language | File case | Symbol cases |
 |---|---|---|
 | rust | snake_case (100%) | const=SCREAMING_SNAKE_CASE, enum=PascalCase, function=snake_case, impl=PascalCase, module=snake_case, struct=PascalCase, trait=PascalCase, type=PascalCase |
-| javascript | kebab-case (90%) | const=SCREAMING_SNAKE_CASE, function=camelCase |
+| javascript | kebab-case (92%) | const=SCREAMING_SNAKE_CASE, function=camelCase |
 | bash | kebab-case (100%) |  |
 | typescript | kebab-case (100%) | const=SCREAMING_SNAKE_CASE, field=camelCase, function=camelCase, interface=PascalCase, method=PascalCase, type=PascalCase |
 | powershell | kebab-case (100%) |  |
@@ -113,13 +113,13 @@
 
 ### Recent commits (top 10)
 
-- `9f0b742526e6` docs: record detector false-negative blocker
-- `3d4c449dd8ae` docs: record host boundary probe
-- `0a591b12c405` docs: refresh code map
-- `c0a156a5eb9d` docs: record CLI source confinement probe
-- `e8b062c97391` docs: record Claude tool egress proof
-- `0e5e89b2abf3` docs: record Codex tool cycle egress proof
-- `c5d79c100134` docs: record Claude relay feasibility
-- `551f90d8a879` docs: record Codex tool result mediation
-- `d343546a6ba3` docs: record Codex media egress refusal
-- `b9c4d551f5e0` docs: refresh code map
+- `e955ea829c63` docs: scope synthetic alias continuity observation
+- `54e47a2b5b80` fix: harden synthetic privacy egress probes
+- `d3755b706ab7` fix: make host env sentinel self-contained
+- `73deaea4d8bc` probe host files env sockets and pid isolation
+- `4162e5f73922` probe Codex and Claude source confinement
+- `eeb12b56883c` probe Claude tool result egress cycle
+- `db858c96fa4f` probe Codex tool result egress cycle
+- `d9fb9d63f773` probe Claude Code through Hacienda relay
+- `e8d396ee4bea` probe redaction of Codex tool results
+- `fb683fdce7f2` probe Codex image egress fail-closed
