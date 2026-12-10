@@ -98,9 +98,10 @@ impl LaunchPlan {
 /// Where the machine is. Every variant carries only what is valid while the machine is there:
 /// `Idle` and `Closed` carry nothing, live states carry the plan, and only live-protected states
 /// carry a session id.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum State {
     /// No protected session. Ordinary Rune sessions are unaffected and visibly unprotected.
+    #[default]
     Idle,
     /// Spawning the isolated server and its synthetic mirror; nothing may be submitted.
     Launching { plan: LaunchPlan, deadline_ms: i64 },
@@ -114,12 +115,6 @@ pub enum State {
     Purging { plan: LaunchPlan },
     /// Purged. Terminal for this machine; a new launch starts fresh.
     Closed,
-}
-
-impl Default for State {
-    fn default() -> Self {
-        State::Idle
-    }
 }
 
 impl State {
@@ -279,7 +274,8 @@ impl Event {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Effect {
     /// Spawn the isolated server under the plan's allowlist over the synthetic mirror.
-    Spawn(LaunchPlan),
+    /// Boxed so the small probe/purge/blocked variants do not carry the plan's size.
+    Spawn(Box<LaunchPlan>),
     /// Re-prove the privacy hook through the gated route before any submission.
     ProbeHook { server_url: String, challenge: String },
     /// Remove the per-matter protected tree.
@@ -373,7 +369,7 @@ fn transition(state: State, event: Event, now: i64) -> (State, Vec<Effect>) {
             let env = isolation::env_allowlist(&layout, &server_url);
             let plan = LaunchPlan { matter_id, server_key, identity, server_url, layout, env };
             let next = State::Launching { deadline_ms: now + LAUNCH_TIMEOUT_MS, plan: plan.clone() };
-            (next, vec![Effect::Spawn(plan)])
+            (next, vec![Effect::Spawn(Box::new(plan))])
         }
         (State::Launching { plan, .. }, Event::ServerReady { session_id, .. }) => {
             let challenge = plan.identity.marker.clone();

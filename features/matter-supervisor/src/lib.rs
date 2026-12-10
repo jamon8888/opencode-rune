@@ -202,17 +202,14 @@ pub fn poll(host: &mut dyn MatterSupervisorHost, _tx: &mut Tx) -> bool {
     }
     // Once the state is not live (or the machine is empty), the isolated process must go.
     #[cfg(not(target_arch = "wasm32"))]
-    if host.state().child.is_some() && (!host.state().phase.is_live() || matches!(host.state().phase, State::Purging { .. })) {
-        if let Some(mut child) = host.state_mut().child.take() {
-            let _ = child.kill();
-        }
+    if host.state().child.is_some()
+        && (!host.state().phase.is_live() || matches!(host.state().phase, State::Purging { .. }))
+        && let Some(mut child) = host.state_mut().child.take()
+    {
+        child.kill().ok();
     }
     // Worker completions land as events.
-    loop {
-        let outcome = match host.state().outcomes.1.try_recv() {
-            Ok(outcome) => outcome,
-            Err(_) => break,
-        };
+    while let Ok(outcome) = host.state().outcomes.1.try_recv() {
         let now = host.now_ms();
         let event = match outcome {
             Outcome::SpawnReady { session_id, identity_ok } => {
@@ -240,7 +237,7 @@ pub fn poll(host: &mut dyn MatterSupervisorHost, _tx: &mut Tx) -> bool {
 /// Performs one effect. True when the window should redraw.
 fn run_effect(host: &mut dyn MatterSupervisorHost, effect: Effect) -> bool {
     match effect {
-        Effect::Spawn(plan) => spawn_isolated(host, plan),
+        Effect::Spawn(plan) => spawn_isolated(host, *plan),
         Effect::ProbeHook { server_url, challenge: _ } => probe_hook(host, server_url),
         Effect::Purge { root } => purge_tree(host, root),
         Effect::Blocked(reason) => {
@@ -257,7 +254,7 @@ fn run_effect(host: &mut dyn MatterSupervisorHost, effect: Effect) -> bool {
 fn spawn_isolated(host: &mut dyn MatterSupervisorHost, plan: LaunchPlan) -> bool {
     host.state_mut().child = None;
     // A crashed run's leftovers for this matter go first; the purge guard keeps this scoped.
-    let _ = isolation::purge(&plan.layout.root);
+    isolation::purge(&plan.layout.root).ok();
     let spawned = isolation::create(&plan.layout).ok().and_then(|()| host.resolve_cli()).and_then(|argv| {
         let (program, base_args) = argv.split_first()?;
         let mut cmd = std::process::Command::new(program);
@@ -311,7 +308,7 @@ fn start_readiness_worker(host: &mut dyn MatterSupervisorHost, plan: LaunchPlan)
         } else {
             Outcome::SpawnFailed
         };
-        let _ = sender.send(outcome);
+        sender.send(outcome).ok();
         if let Some(wake) = wake {
             wake();
         }
@@ -325,12 +322,16 @@ fn start_readiness_worker(host: &mut dyn MatterSupervisorHost, plan: LaunchPlan)
 fn probe_hook(host: &mut dyn MatterSupervisorHost, _server_url: String) -> bool {
     let sender = host.state().outcomes.0.clone();
     let wake = host.waker();
+    // The dev-only acknowledgment is process configuration read at this effect's boundary:
+    // this feature crate has no app config.rs layer to route it through
+    // (`features/updater/src/feed.rs::env` reads process env the same way).
+    #[allow(clippy::disallowed_methods)]
     let acknowledged = std::env::var(HOOK_PROOF_ACK_ENV).ok().as_deref() == Some(HOOK_PROOF_ACK);
     drop(rune::task::spawn("matter-supervisor-hook", move || {
         // The proof's liveness half: the isolated server is still answering. The attestation
         // half is the operator's `HOOK_PROOF_ACK_ENV`; both are required.
         let live = wait_for_port(5);
-        let _ = sender.send(Outcome::HookProof { verified: acknowledged && live });
+        sender.send(Outcome::HookProof { verified: acknowledged && live }).ok();
         if let Some(wake) = wake {
             wake();
         }
@@ -353,7 +354,7 @@ fn purge_tree(host: &mut dyn MatterSupervisorHost, root: PathBuf) -> bool {
     let wake = host.waker();
     drop(rune::task::spawn("matter-supervisor-purge", move || {
         let failed = isolation::purge(&root).is_err();
-        let _ = sender.send(Outcome::Purged { failed });
+        sender.send(Outcome::Purged { failed }).ok();
         if let Some(wake) = wake {
             wake();
         }
@@ -369,7 +370,7 @@ fn purge_tree(host: &mut dyn MatterSupervisorHost, _root: PathBuf) -> bool {
 
 /// Delivers a worker outcome through the state's channel so the next poll sees it as an event.
 fn send_outcome(host: &mut dyn MatterSupervisorHost, outcome: Outcome) {
-    let _ = host.state().outcomes.0.send(outcome);
+    host.state().outcomes.0.send(outcome).ok();
 }
 
 /// Waits up to `tries` × 100 ms for the isolated server's loopback port. A listener check, not
@@ -397,9 +398,9 @@ pub fn close_purge(host: &mut dyn MatterSupervisorHost) {
         };
         if let Some(root) = root {
             if let Some(mut child) = host.state_mut().child.take() {
-                let _ = child.kill();
+                child.kill().ok();
             }
-            let _ = isolation::purge(&root);
+            isolation::purge(&root).ok();
         }
     }
     #[cfg(target_arch = "wasm32")]
