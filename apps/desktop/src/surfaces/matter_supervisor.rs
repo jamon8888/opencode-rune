@@ -12,7 +12,7 @@ use opencode_kernel::{CommandEntry, Feature, KernelBuilder, Slot};
 
 use crate::App;
 
-static MATTER_SUPERVISOR: Slot<MatterSupervisorState> = Slot::new();
+pub(crate) static MATTER_SUPERVISOR: Slot<MatterSupervisorState> = Slot::new();
 
 impl MatterSupervisorHost for App {
     fn state(&self) -> &MatterSupervisorState {

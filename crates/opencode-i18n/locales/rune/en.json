@@ -556,5 +556,6 @@
   "rune.matterSupervisor.story.env": "Env allowlist",
   "rune.matterSupervisor.story.sentinel": "Host env sentinel",
   "rune.matterSupervisor.story.sentinelAbsent": "absent from allowlist",
-  "rune.matterSupervisor.story.empty": "Press L to launch; the triggers drive every check and failure."
+  "rune.matterSupervisor.story.empty": "Press L to launch; the triggers drive every check and failure.",
+  "rune.matterSupervisor.story.note": "Story only: triggers drive the machine directly, effects are shown, never executed."
 }
