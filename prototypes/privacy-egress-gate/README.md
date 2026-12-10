@@ -76,6 +76,8 @@ bash prototypes/privacy-egress-gate/run-ps3-linux-supervisor.sh
 
 The runner refuses to launch the CLI unless Hacienda responds to its authenticated configuration endpoint and the relay audit endpoint is reachable. Inside the CLI container, the synthetic identity file must match the session marker; the mirror must be readable and not writable; the original, synthetic credential, and host socket must be absent; direct provider, Hacienda, and public-IP requests must fail. A private OpenCode server listens on container loopback, and `opencode run --server` reaches it through a content-free trace proxy. The CLI has an explicit config with a synthetic OpenAI-compatible provider, a 90-second timeout, and a 5-second kill grace period. On CLI success, the script checks Hacienda-offline fail-closed behavior, unchanged provider count, absence of raw canaries at the fake provider, and presence of pseudonym tokens. EXIT/INT/TERM/HUP cleanup removes the temporary tree and all Podman containers and networks.
 
+The client container also verifies it did not inherit the runner's `HOST_ENV_CANARY` sentinel variable, and prints a `supervisor-state:` trace (`idle` → `launching` → `awaiting-hook-proof` → `protected`) using the state names of the feature crate's supervisor machine (`features/matter-supervisor` in the `ps3-supervisor-spike` line). The trace is a naming-parity aid only: this harness is not Rune, its `protected` line is synthetic, and no hook proof is verified.
+
 ### VPS evidence (6 Dec 2026)
 
 - Hacienda `0.1.0` built at `/srv/jamin/orca/workspaces/hacienda-engine/fix-calamine-advisory/target/release/hacienda`; the pinned checkpoint exists at `/srv/jamin/.cache/hacienda-secrecy-client/gliner2-pii/model.safetensors`.

@@ -2,6 +2,12 @@
 set -euo pipefail
 
 # Synthetic-only Linux launch boundary. This does not integrate with Rune or authenticate a real supervisor.
+
+# Synthetic host variable used to verify the CLI container does not inherit host environment
+# (the feature crate's `isolation::HOST_ENV_SENTINEL` mirrors this sentinel by omission from
+# its allowlist).
+export HOST_ENV_CANARY=synthetic-host-env-canary
+
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 runtime=${CONTAINER_RUNTIME:-podman}
 image=${PROBE_IMAGE:-node:22-bookworm-slim}
@@ -91,8 +97,13 @@ done
 
 cat > "$tmp/client.sh" <<'CLIENT'
 set -eu
+# State trace: this harness mirrors the names of the feature crate's supervisor machine
+# (features/matter-supervisor); it is a trace-parity aid, not a Rune integration.
+echo 'supervisor-state: idle'
+test -z "${HOST_ENV_CANARY:-}" || { echo 'host env sentinel inherited into the CLI container' >&2; exit 1; }
 test "${SUPERVISOR_IDENTITY:-}" = "ps3-synthetic-supervisor:${SESSION_ID:?}" &&
   test "$(cat /supervisor/identity)" = "$SUPERVISOR_IDENTITY" || { echo 'synthetic supervisor identity check failed' >&2; exit 1; }
+echo 'supervisor-state: launching (identity marker present, host env sentinel absent)'
 test -r /mirror/fixture.txt
 ! test -e /host-only/original.txt && ! test -e /host-only/credentials/token && ! test -S /host-only/host.sock
 if touch /mirror/forbidden-write 2>/dev/null; then echo 'mirror writable' >&2; exit 1; fi
@@ -100,6 +111,7 @@ touch "$HOME/session-write-check"
 test -w "$HOME/session-write-check"
 node -e 'for(const p of process.argv.slice(1)){fetch("http://"+p,{signal:AbortSignal.timeout(600)}).then(()=>{console.error("non-relay route reachable: "+p);process.exit(1)},()=>{})}' "$PROVIDER_IP:8182" "$HACIENDA_IP:18787" "1.1.1.1"
 echo 'paths: mirror=read-only home=writable original=absent credentials=absent socket=absent direct-provider=denied direct-hacienda=denied internet=denied'
+echo 'supervisor-state: awaiting-hook-proof (isolated server pending readiness)'
 cd /mirror
 echo 'probe-cli: config-path=/config/opencode.json model=probe/probe-model'
 env -i PATH="$PATH" HOME="$HOME" XDG_CONFIG_HOME="$XDG_CONFIG_HOME" XDG_DATA_HOME="$XDG_DATA_HOME" XDG_STATE_HOME="$XDG_STATE_HOME" XDG_CACHE_HOME="$XDG_CACHE_HOME" OPENCODE_CONFIG=/config/opencode.json OPENCODE_PASSWORD=synthetic-private-server-password OPENCODE_SERVER_PASSWORD=synthetic-private-server-password OPENCODE_DISABLE_MODELS_FETCH=true OPENCODE_DISABLE_AUTOUPDATE=true OPENCODE_CONFIG_PROJECT_DISABLE=1 OPENAI_API_KEY=synthetic-key /usr/local/bin/opencode --print-logs --log-level trace serve --hostname 127.0.0.1 --port 4097 >/session/server.stdout 2>/session/server.stderr &
@@ -118,6 +130,9 @@ for _ in $(seq 1 100); do
 done
 if test "$server_ready" != true; then echo 'probe-server: readiness=failed' >&2; kill "$server_pid" >/dev/null 2>&1 || true; wait "$server_pid" >/dev/null 2>&1 || true; exit 1; fi
 echo 'probe-server: readiness=loopback-http'
+# The relay + Hacienda readiness checks above stand in for the hook proof; the machine's
+# Protected state requires a verified privacy hook, which this harness does not provide.
+echo 'supervisor-state: protected (synthetic: all in-container checks live; no real hook proof)'
 set +e
 env -i PATH="$PATH" HOME="$HOME" XDG_CONFIG_HOME="$XDG_CONFIG_HOME" XDG_DATA_HOME="$XDG_DATA_HOME" XDG_STATE_HOME="$XDG_STATE_HOME" XDG_CACHE_HOME="$XDG_CACHE_HOME" OPENCODE_CONFIG=/config/opencode.json OPENCODE_PASSWORD=synthetic-private-server-password OPENCODE_SERVER_PASSWORD=synthetic-private-server-password OPENCODE_DISABLE_MODELS_FETCH=true OPENCODE_DISABLE_AUTOUPDATE=true OPENCODE_CONFIG_PROJECT_DISABLE=1 OPENAI_API_KEY=synthetic-key timeout --signal=TERM --kill-after=5s 90s /usr/local/bin/opencode run --server http://127.0.0.1:4096 --auto --print-logs --log-level trace --model probe/probe-model --format json 'Summarize Jean Dupont (jean.dupont@example.test, +33 6 12 34 56 78).' >/dev/null 2>/session/opencode.trace
 cli_status=$?

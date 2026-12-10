@@ -15,6 +15,7 @@ members = [
     "features/find",
     "features/history",
     "features/inbox",
+    "features/matter-supervisor",
     "features/mcp",
     "features/mentions",
     "features/narrow",
