@@ -2,7 +2,7 @@
 //! `opencode_plugin_runtime::contracts`) and Console (the Studio output and command bar).
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::rc::{Rc, Weak};
 
 use opencode_plugin_runtime::bindings::{
@@ -12,6 +12,7 @@ use opencode_plugin_runtime::bindings::{
 };
 use opencode_plugin_spec as spec;
 use rune_psychoscript::LogLevel;
+use rustc_hash::FxHashMap;
 
 use super::{
     Data, HostCtx, JsError, JsFn, JsResult, Key, Val, arg_data, arg_str, arg_val, call_fn_val,
@@ -24,12 +25,12 @@ use crate::plugin_host::{console, vm::Vmx};
 thread_local! {
     /// Each store value's version, by plugin then key: what memos and `Changed` follow. A session
     /// value's write also moves its store's (the bare name's), which `Version` and `Changed` read.
-    static VERSIONS: RefCell<HashMap<String, HashMap<String, u64>>> = RefCell::default();
+    static VERSIONS: RefCell<FxHashMap<String, FxHashMap<String, u64>>> = RefCell::default();
     /// Ephemeral process-memory store values (`Store.Memory`), keyed by `(plugin, name)`: survives
     /// plugin hot reload, never touches SQLite, and resets on app restart.
-    static MEMORY: RefCell<HashMap<(String, String), Data>> = RefCell::default();
+    static MEMORY: RefCell<FxHashMap<(String, String), Data>> = RefCell::default();
     /// Dedicated version counters for `Store.Memory`, isolated from persistent `VERSIONS`.
-    static MEMORY_VERSIONS: RefCell<HashMap<String, HashMap<String, u64>>> = RefCell::default();
+    static MEMORY_VERSIONS: RefCell<FxHashMap<String, FxHashMap<String, u64>>> = RefCell::default();
     /// Monotonic counter bumped on `store_changed` / `memory_changed` so watched-signal stamps
     /// and menubar checks notice store writes without bumping global `plugin_host::epoch()`.
     static GENERATION: Cell<u64> = const { Cell::new(0) };
@@ -48,7 +49,7 @@ struct ParsedEntry {
 
 #[derive(Default)]
 struct ParsedCache {
-    map: HashMap<Rc<str>, ParsedEntry>,
+    map: FxHashMap<Rc<str>, ParsedEntry>,
     tick: u64,
 }
 
@@ -131,7 +132,23 @@ pub fn build(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, name: &str, obj: Val) -> JsRe
             struct ConsoleHost {
                 own: Rc<str>,
             }
+            impl ConsoleHost {
+                fn push(&self, ctx: &mut HostCtx<'_>, level: LogLevel, args: Vec<Val>) -> JsResult<()> {
+                    let parts: Vec<String> = args.into_iter().map(|v| ctx.format_val(v)).collect();
+                    console::push(&self.own, level, &parts.join("\t"));
+                    Ok(())
+                }
+            }
             impl console_binding::Service for ConsoleHost {
+                fn log(&self, ctx: &mut HostCtx<'_>, arg0: Vec<Val>) -> JsResult<()> {
+                    self.push(ctx, LogLevel::Info, arg0)
+                }
+                fn warn(&self, ctx: &mut HostCtx<'_>, arg0: Vec<Val>) -> JsResult<()> {
+                    self.push(ctx, LogLevel::Warn, arg0)
+                }
+                fn error(&self, ctx: &mut HostCtx<'_>, arg0: Vec<Val>) -> JsResult<()> {
+                    self.push(ctx, LogLevel::Error, arg0)
+                }
                 fn lines(&self, _ctx: &mut HostCtx<'_>) -> JsResult<Encoded<Vec<spec::ConsoleLine>>> {
                     cx::read(Dep::Console);
                     with_app("Console.Lines", |app| Ok(console::lines(app).into()))
@@ -168,23 +185,7 @@ pub fn build(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, name: &str, obj: Val) -> JsRe
                 obj,
                 spec_half(vmx.half.kind),
                 Rc::new(ConsoleHost { own: vmx.half.id.clone() }),
-            )?;
-            for (method_name, level) in [
-                (console_binding::KEY_LOG.as_str(), LogLevel::Info),
-                (console_binding::KEY_WARN.as_str(), LogLevel::Warn),
-                (console_binding::KEY_ERROR.as_str(), LogLevel::Error),
-            ] {
-                let plugin = vmx.half.id.clone();
-                method(ctx, obj, method_name, move |ctx, args| {
-                    let mut parts = Vec::with_capacity(args.len());
-                    for i in 0..args.len() {
-                        parts.push(ctx.format_val(args.get(i)));
-                    }
-                    console::push(&plugin, level, &parts.join("\t"));
-                    Ok(Val::UNDEFINED)
-                });
-            }
-            Ok(())
+            )
         }
     }
 }
@@ -197,10 +198,10 @@ pub fn store_version(plugin: &str, key: &str) -> u64 {
 /// Notes that store `key` of `plugin` changed (for a session's value, its store too).
 pub fn store_changed(plugin: &str, key: &str) {
     VERSIONS.with_borrow_mut(|v| {
-        if !v.contains_key(plugin) {
-            v.insert(plugin.to_owned(), HashMap::new());
-        }
-        let Some(keys) = v.get_mut(plugin) else { return };
+        let keys = match v.get_mut(plugin) {
+            Some(keys) => keys,
+            None => v.entry(plugin.to_owned()).or_default(),
+        };
         let mut up = |k: &str| match keys.get_mut(k) {
             Some(n) => *n += 1,
             None => {
@@ -222,10 +223,10 @@ pub fn memory_version(plugin: &str, name: &str) -> u64 {
 
 fn memory_changed(plugin: &str, name: &str) {
     MEMORY_VERSIONS.with_borrow_mut(|v| {
-        if !v.contains_key(plugin) {
-            v.insert(plugin.to_owned(), HashMap::new());
-        }
-        let Some(keys) = v.get_mut(plugin) else { return };
+        let keys = match v.get_mut(plugin) {
+            Some(keys) => keys,
+            None => v.entry(plugin.to_owned()).or_default(),
+        };
         match keys.get_mut(name) {
             Some(n) => *n += 1,
             None => {
@@ -294,11 +295,22 @@ fn memory_store(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, name: String, initial: Val
         let data = arg_data(ctx, args, 0)?;
         let changed = MEMORY.with_borrow_mut(|m| {
             let entry_key = (p.to_string(), n.to_string());
-            if m.get(&entry_key).unwrap_or(&def) == &data {
-                return false;
+            match m.entry(entry_key) {
+                Entry::Occupied(mut e) => {
+                    if e.get() == &data {
+                        return false;
+                    }
+                    e.insert(data);
+                    true
+                }
+                Entry::Vacant(v) => {
+                    if def == data {
+                        return false;
+                    }
+                    v.insert(data);
+                    true
+                }
             }
-            m.insert(entry_key, data);
-            true
         });
         if changed {
             memory_changed(&p, &n);

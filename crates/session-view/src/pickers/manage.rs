@@ -212,6 +212,7 @@ impl super::Pickers {
     fn manage_sections(&self) -> Vec<ManageSection<'_>> {
         let query = self.manage.as_ref().map_or("", |m| m.search.text.as_str()).trim().to_owned();
         let mut models: Vec<&Model> = self.catalog.models.iter()
+            .filter(|m| !m.is_speed)
             .filter(|m| query.is_empty() || search::score(&query, &[m.group.as_ref(), m.name.as_str(), m.id.as_str()]).is_some())
             .collect();
         models.sort_by(|a, b| host::provider_rank(a).cmp(&host::provider_rank(b)).then_with(|| super::order::newest_first(a, b)));
@@ -323,7 +324,7 @@ pub fn layer<S: PickerHost>(s: &S, p: &Pal) -> Vec<El> {
             // `packages/app/src/providers/models/manage.tsx:34-40`: toggling a section's visibility
             // scopes strictly to that provider's paid (`free == false`) or free (`free == true`) models.
             let keys = pk.catalog.models.iter()
-                .filter(|x| x.provider == sec.provider_id && x.free == sec.free)
+                .filter(|x| !x.is_speed && x.provider == sec.provider_id && x.free == sec.free)
                 .map(|x| x.key.to_string())
                 .collect();
             (menu.active, keys)
@@ -386,18 +387,18 @@ fn header<S: PickerHost>(s: &S, p: &Pal, sec: &ManageSection<'_>, open: bool, se
     let models = sec.models.as_slice();
     let free = sec.free;
     let menu_open = menu.is_some();
-    let name = if free {
-        opencode_i18n::t!("provider.connect.opencode.freeName").to_owned()
+    let name: &str = if free {
+        opencode_i18n::t!("provider.connect.opencode.freeName")
     } else {
-        models.first().map_or(category.to_owned(), |m| m.group.to_string())
+        models.first().map_or(category, |m| m.group.as_ref())
     };
-    let first = models.first().map_or(String::new(), |m| m.key.to_string());
+    let first: &str = models.first().map_or("", |m| m.key.as_ref());
     let fold = category.to_owned();
     let mut trigger = row().key("trigger").role("button").expanded(open).label(format!("{name} models")).w_full().min_h(36.0)
         .pl(12.0).pr(40.0).center_y().radius(6.0)
         .child(row().key("label").gap(8.0).center_y().shrink().min_w(0.0)
-            .child(icon(mark::mark(&first), 16.0).color(p.icon))
-            .child(text(name.clone()).font(UI_MED).color(p.text).truncate().shrink().min_w(0.0))
+            .child(icon(mark::mark(first), 16.0).color(p.icon))
+            .child(text(name.to_owned()).font(UI_MED).color(p.text).truncate().shrink().min_w(0.0))
             .child(icon(&ic::CHEVRON_DOWN, 14.0).key("chevron").color(p.icon_muted).ml(-2.0)
                 .rotate(if open { 0.0 } else { -std::f32::consts::FRAC_PI_2 }).mirror_in_rtl()));
     if !searching {

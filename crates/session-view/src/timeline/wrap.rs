@@ -280,7 +280,18 @@ impl RowSpec {
         } else if matches!(self.content, RowContent::PendingFooter) {
             // Moves on the exact same SLIDE spring as the steer bubbles above it; soft 12 pt
             // feather ensures delivery unmount never hard-slices the label while collapsing.
-            row.fold_glide(opencode_ui::roll::SLIDE).fold_feather(12.0)
+            // Enter holds opacity at 0 while `presence < 0.45` so the first rising steer bubble
+            // clears the footer band before "Pending" eases in, keeps opacity at 1.0 while mounted
+            // across subsequent steers, and fades smoothly out on delivery unmount.
+            let row = row.fold_glide(opencode_ui::roll::SLIDE).fold_feather(12.0);
+            if s.smooth_timeline() && !s.reduced_motion() {
+                let mut tr = rune::Transition::opacity()
+                    .springs(rune::SpringPair::new(opencode_ui::roll::SLIDE, rune::Spring::new(0.16, 0.0)));
+                tr.insertion.opacity_window = (0.45, 1.0);
+                row.transition(tr)
+            } else {
+                row.transition(rune::Transition::none())
+            }
         } else if matches!(self.content, RowContent::User { .. } | RowContent::Pending { .. } | RowContent::TurnFooter { .. }) {
             // User/Pending prompts and sealed TurnFooters (growing their bottom `under` room when
             // a new prompt lands below) glide on SLIDE with zero feather mask over Copy/meta.
@@ -293,10 +304,12 @@ impl RowSpec {
             // it feathers nothing and its cards and trailing Output rows are never faded or
             // clipped by a child's fold (#1362). While closed (such as when mounting at the live
             // tail), it keeps a proportional 10 pt feather instead of a 0 pt razor cut.
-            let rising_tall = s.expanded().opening_tail_skip(&self.disclosure()).is_some_and(|skip| skip > 0);
+            let disc_state = s.expanded().get(&self.disclosure());
+            let rising_tall = matches!(disc_state, Some(crate::disclosure::Disclosure::OpeningTail { skip, .. }) if skip > 0);
+            let shutting_tail = matches!(disc_state, Some(crate::disclosure::Disclosure::Shutting { skip, .. }) if skip > 0);
             let fold_edge = k.get(&crate::disclosure::FOLD_FEATHER);
             let (row, feather) = match self.fold_edge_state(s, body_open) {
-                FoldEdge::Closing => (row.clip_soft(0.0), fold_edge),
+                FoldEdge::Closing => (row.clip_soft(0.0), if shutting_tail { 0.0 } else { fold_edge }),
                 FoldEdge::Open => (row, 0.0),
                 FoldEdge::Closed => (row, COMPACT_FEATHER.min(fold_edge)),
             };

@@ -115,12 +115,12 @@ fn plugin_in_scope(c: &plugin::Contribs, scope: SurfaceScope) -> bool {
             !c.titlebar_items.is_empty()
                 || c.slots.iter().any(|s| matches!(s.spec.at, SlotName::SidebarHeader | SlotName::SidebarSection))
         }
-        // Keep `SessionHeader` here while `shell/view/session.rs` builds `header(...)` inside
-        // `timeline-fade`'s `region_with`.
+        // `session-header` is hoisted out of `timeline-fade` into a sibling overlay using
+        // `SurfaceScope::Header`, so `timeline-fade` only tracks message-footer and code-block slots.
         SurfaceScope::Session => {
             !c.code_blocks.is_empty()
                 || !c.code_block_actions.is_empty()
-                || c.slots.iter().any(|s| matches!(s.spec.at, SlotName::SessionHeader | SlotName::SessionMessageFooter))
+                || c.slots.iter().any(|s| s.spec.at == SlotName::SessionMessageFooter)
         }
         SurfaceScope::Header => c.slots.iter().any(|s| s.spec.at == SlotName::SessionHeader),
         SurfaceScope::Composer => !c.composer_pills.is_empty() || c.commands.iter().any(|cmd| cmd.spec.slash.is_some()),
@@ -135,7 +135,7 @@ fn surface_key_in_scope(key: &str, scope: SurfaceScope) -> bool {
         SurfaceScope::Titlebar => false,
         SurfaceScope::Sidebar => key.starts_with("slot:sidebar."),
         SurfaceScope::Session => {
-            key.starts_with("slot:session.header:") || key.starts_with("slot:session.message.footer:") || key.starts_with("code:")
+            key.starts_with("slot:session.message.footer:") || key.starts_with("code:")
         }
         SurfaceScope::Header => key.starts_with("slot:session.header:"),
         SurfaceScope::Composer => key.starts_with("pill:"),
@@ -498,12 +498,9 @@ impl PluginHost {
 
     /// Drops `plugin`'s model badges and Go usage unless they were written by `keep_vm`.
     pub fn clear_model_badges(&mut self, plugin: &str, keep_vm: Option<u64>) {
-        if self.model_badges.get(plugin).is_some_and(|(vm, _)| Some(*vm) != keep_vm) {
-            self.model_badges.remove(plugin);
-        }
-        if self.go_usage.get(plugin).is_some_and(|(vm, _)| Some(*vm) != keep_vm) {
-            self.go_usage.remove(plugin);
-        }
+        if self.model_badges.get(plugin).is_some_and(|(vm, _)| Some(*vm) != keep_vm) { self.model_badges.remove(plugin); }
+        if self.go_usage.get(plugin).is_some_and(|(vm, _)| Some(*vm) != keep_vm) { self.go_usage.remove(plugin); }
+        if !self.model_badges.contains_key(plugin) && !self.go_usage.contains_key(plugin) { self.dormant.clear_badge_scope(plugin); }
     }
 
     pub fn half(&self, id: &str) -> Option<&Rc<Half>> {
@@ -589,6 +586,7 @@ fn notify_picker_inner(app: &mut App, kind: crate::pickers::Kind, only_new: bool
     } else {
         HashSet::new()
     };
+    dormant::prune_mismatched_badges(app);
     runtime::boot::doze_owed(app);
     runtime::boot::adopt_later_signal(app, SIGNAL);
     dormant::wake_signal(app, SIGNAL);
@@ -628,6 +626,10 @@ pub fn server_event(app: &mut App, ty: &str, data: &serde_json::Value) {
     if dormant_hit {
         dormant::buffer_event(app, &srv, ty, data);
     }
+    if ty == "session.execution.succeeded" {
+        dormant::prune_mismatched_badges(app);
+    }
+    dormant::on_server_event(app, &srv, ty, data);
     if !has_prefix_listener {
         return;
     }

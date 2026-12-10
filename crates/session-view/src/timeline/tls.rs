@@ -42,6 +42,28 @@ pub(crate) fn rest_trim(keep_sessions: Option<&[&str]>, full_rest: bool) {
     crate::table_fmt::rest_trim();
 }
 
+/// Active 30-second retention: drops closed/stale sessions from per-session timeline TLS caches
+/// while preserving all `keep_sessions` (all open tabs + sibling windows) untouched for 0 ms switch.
+pub(crate) fn retain_sessions(keep_sessions: &[&str]) {
+    let Some(kept) = super::projection::rest_trim_for(Some(keep_sessions)) else { return };
+    super::group_hash::rest_trim(&kept, false);
+    super::stamp_cache::rest_trim(&kept, false);
+    super::turn_cache::retain_kept(&kept);
+    super::rest_turn_of(&kept);
+}
+
+/// Immediately evicts closed or hibernated `session_ids` from all per-session timeline TLS caches.
+pub(crate) fn forget_sessions(session_ids: &[String]) {
+    if session_ids.is_empty() {
+        return;
+    }
+    super::projection::forget_sessions(session_ids);
+    super::turn_cache::forget_sessions(session_ids);
+    super::group_hash::forget_sessions(session_ids);
+    super::stamp_cache::forget_sessions(session_ids);
+    super::forget_turn_of(session_ids);
+}
+
 pub(super) fn rc_rows_bytes(chunk: &Rc<[RowSpec]>, seen_rc: &mut HashSet<usize>) -> usize {
     let ptr = Rc::as_ptr(chunk).cast::<()>() as usize;
     if !seen_rc.insert(ptr) {
@@ -139,7 +161,7 @@ fn row_spec_heap_bytes(r: &RowSpec, seen_rc: &mut HashSet<usize>) -> usize {
                 | TurnRowKind::Thought { group, .. }
                 | TurnRowKind::Calls { group, .. } => rc_locs_bytes(group, seen_rc),
                 TurnRowKind::Fallback { fold } => fold.as_deref().map_or(0, str::len),
-                TurnRowKind::Subagent { .. } | TurnRowKind::Question { .. } => 0,
+                TurnRowKind::Subagent { .. } | TurnRowKind::Question { .. } | TurnRowKind::Secret { .. } => 0,
             };
             std::mem::size_of::<TurnRow>().saturating_add(kind)
         }

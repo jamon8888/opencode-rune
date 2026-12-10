@@ -192,6 +192,8 @@ pub fn index(s: &dyn SettingsHost) -> Vec<Entry> {
             Page::Worktrees => "workspaces disk usage cleanup delete",
             Page::Providers => "connect api key credentials",
             Page::Models => "model picker visibility",
+            Page::Roles => "subagents agents general explore title model",
+            Page::Secrets => "env environment api key secret token",
             _ => "",
         };
         out.push(entry(&page, &label, &label, None, keywords, "", true));
@@ -210,12 +212,7 @@ pub fn index(s: &dyn SettingsHost) -> Vec<Entry> {
     // A server's own rows are indexed only for the server its pages show, while they can load
     // (`canIndexServerSettings`).
     let servers = pages::servers::inventory::list(s);
-    let selected = servers
-        .iter()
-        .find(|x| x.key == s.settings_pages().server.key)
-        .or_else(|| servers.first())
-        .cloned()
-        .unwrap_or_else(pages::servers::inventory::fallback_own);
+    let selected = pages::servers::inventory::selected(s);
     let new_nav = s.settings().new_navigation_enabled();
     let proto = !new_nav && s.settings().navigation_prototype();
     // Single-source switch and choice rows share titles, descriptions, keywords, and visibility
@@ -228,13 +225,46 @@ pub fn index(s: &dyn SettingsHost) -> Vec<Entry> {
         add(row.page.to_page(), row.key.target, row.title, row.section, row.search_description_key(), meta.keywords);
     }
     for (page, target, title, section, description, keywords) in CUSTOM_ROWS {
-        if matches!(page, Page::Servers | Page::Models) && !selected.availability.can_index() {
+        if matches!(page, Page::Servers) && !selected.availability.can_index() {
             continue;
         }
         if (proto || new_nav) && *target == "settings-tab-layout" {
             continue;
         }
         add(page.clone(), target, *title, *section, *description, keywords);
+    }
+    if selected.availability.can_index() {
+        if s.settings().model_roles() {
+            add(
+                Page::Roles,
+                "settings-subagent-model-general",
+                key!("settings.roles.subagent.general.title"),
+                Some(key!("settings.roles.section.subagents")),
+                Some(key!("settings.roles.subagent.general.description")),
+                "subagent general agent model override default session",
+            );
+            add(
+                Page::Roles,
+                "settings-subagent-model-explore",
+                key!("settings.roles.subagent.explore.title"),
+                Some(key!("settings.roles.section.subagents")),
+                Some(key!("settings.roles.subagent.explore.description")),
+                "subagent explore search agent model override default session",
+            );
+        }
+        let (title_page, title_section) = if s.settings().model_roles() {
+            (Page::Roles, Some(key!("settings.roles.section.background")))
+        } else {
+            (Page::Models, None)
+        };
+        add(
+            title_page,
+            "settings-title-model",
+            key!("settings.models.titleModel.title"),
+            title_section,
+            Some(key!("settings.models.titleModel.description")),
+            "title name thread regenerate ai model automatic small",
+        );
     }
     if new_nav {
         add(Page::General, "settings-navigation-mode", key!("navigation.setting.mode.title"), Some(key!("navigation.page.title")), Some(key!("navigation.setting.mode.description")), "tabs sessions navigation sidebar");
@@ -258,6 +288,14 @@ pub fn index(s: &dyn SettingsHost) -> Vec<Entry> {
         add(Page::General, "terminal-marks-pwsh", key!("rune.settings.general.row.terminalMarks.search"), None, None, "terminal shell integration prompt marks osc 133 powershell pwsh cmd git bash wsl");
     }
     add(Page::General, "terminal-placement", key!("rune.settings.general.row.terminalPlacement.title"), None, Some(key!("rune.settings.general.row.terminalPlacement.description")), "terminal dock side bottom");
+    add(
+        Page::Shortcuts,
+        "terminal-leader-key",
+        key!("rune.settings.shortcuts.leader.title"),
+        None,
+        Some(key!("rune.settings.shortcuts.leader.description")),
+        "leader terminal prefix shortcuts keybind chord tmux",
+    );
     add(Page::Experimental, "record-glitches", key!("rune.settings.developer.rewind.title"), Some(key!("rune.settings.developer.title")), None, "glitch record frames developer");
     for (tab, id, title, keywords) in [
         (ExtensionsTab::Mcps, "mcps", t!("settings.extensions.tab.mcps"), "model context protocol tools"),
@@ -367,7 +405,6 @@ const CUSTOM_ROWS: &[Row] = &[
     (Page::Appearance, "settings-terminal-font", key!("settings.general.row.terminalFont.title"), None, None, "terminal typeface"),
     (Page::Appearance, "settings-zoom", key!("settings.appearance.row.zoom.title"), None, None, "scale size text font larger bigger accessibility"),
     (Page::Appearance, "settings-text-renderer", key!("rune.textRendering.title"), None, Some(key!("rune.textRendering.description")), "font antialiasing smoothing windfoil directwrite cleartype retina"),
-    (Page::Models, "settings-title-model", key!("settings.models.titleModel.title"), None, Some(key!("settings.models.titleModel.description")), "title name thread regenerate ai model automatic small"),
     (Page::Servers, "settings-shell", key!("settings.general.row.shell.title"), None, Some(key!("settings.general.row.shell.description")), "bash zsh powershell"),
 ];
 
@@ -378,32 +415,45 @@ pub fn rank(query: &str, items: Vec<Entry>) -> Vec<Entry> {
     if value.is_empty() {
         return Vec::new();
     }
+    let mut title = String::new();
+    let mut primary = String::new();
+    let mut description = String::new();
+    let mut context = String::new();
     let mut scored: Vec<(Entry, u8)> = items
         .into_iter()
         .filter_map(|item| {
-            let tokens: Vec<&str> = value.split(' ').collect();
-            let title = normalize(&item.title);
-            let primary = normalize(&format!("{} {}", item.title, item.keywords));
-            let description = normalize(&item.description);
-            let context = normalize(&format!("{} {}", item.owner, if item.entity { "" } else { &item.where_ }));
-            let fuzzy = fuzzy(&value, &title);
-            let named = tokens.iter().any(|t| format!("{primary} {description}").contains(t));
-            if !named && !fuzzy {
+            title.clear();
+            normalize_into(&mut title, &item.title);
+            primary.clear();
+            primary.push_str(&title);
+            normalize_into(&mut primary, &item.keywords);
+            description.clear();
+            normalize_into(&mut description, &item.description);
+            let is_fuzzy = fuzzy(&value, &title);
+            let named = value.split(' ').any(|t| primary.contains(t) || description.contains(t));
+            if !named && !is_fuzzy {
                 return None;
             }
-            let all = |hay: &str| tokens.iter().all(|t| hay.contains(t));
+            let all_in = |hay: &str| value.split(' ').all(|t| hay.contains(t));
             let score = if title == value {
                 5
-            } else if all(&title) {
+            } else if all_in(&title) {
                 4
-            } else if all(&primary) {
+            } else if all_in(&primary) {
                 3
-            } else if all(&format!("{primary} {description} {context}")) {
-                2
-            } else if fuzzy {
-                1
             } else {
-                0
+                context.clear();
+                normalize_into(&mut context, &item.owner);
+                if !item.entity {
+                    normalize_into(&mut context, &item.where_);
+                }
+                if value.split(' ').all(|t| primary.contains(t) || description.contains(t) || context.contains(t)) {
+                    2
+                } else if is_fuzzy {
+                    1
+                } else {
+                    0
+                }
             };
             (score > 0).then_some((item, score))
         })
@@ -418,8 +468,27 @@ fn fuzzy(query: &str, title: &str) -> bool {
     opencode_search::model_search::score(query, &[title]).is_some_and(|s| s >= 18 * len)
 }
 
+fn normalize_into(out: &mut String, value: &str) {
+    for word in value.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        if word.is_ascii() {
+            let start = out.len();
+            out.push_str(word);
+            out[start..].make_ascii_lowercase();
+        } else {
+            for ch in word.chars() {
+                out.extend(ch.to_lowercase());
+            }
+        }
+    }
+}
+
 fn normalize(value: &str) -> String {
-    value.to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ")
+    let mut out = String::new();
+    normalize_into(&mut out, value);
+    out
 }
 
 /// A result's group (`category`): Pages, Settings, Projects or Servers.

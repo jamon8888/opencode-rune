@@ -1,19 +1,242 @@
 //! Native [`PerfPanel`] shell rendering, action dispatch, theme mapping, and layout persistence.
 
 use std::borrow::Cow;
+use std::cell::{Cell, RefCell};
 use std::hash::{Hash, Hasher};
+use std::rc::Rc;
 
 use opencode_storage::Lookup;
-use rune::{Cx, El, Tx, col, el, row};
+use rune::{Cx, El, Shape, Tx, col, el, row};
 use rune_perf_monitor::ui::{
-    PerfAction, PerfAttribution, PerfLayout, PerfPanel, PerfSpanEntry, PerfTheme,
-    format_summary_text,
+    CaptureLease, ChartOpts, ControlSync, IdleTimer, LiveRing, PanelLifecycle, PerfAction,
+    PerfAttribution, PerfChartKind, PerfLayout, PerfPanel, PerfPanelState, PerfSpanEntry,
+    PerfTheme, PublishedPhase, build_live_shape, format_summary_text,
 };
 
-use super::process::allocator_gauges;
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "live_inspect.rs"]
+mod live_inspect;
+
+use super::snapshot::PerfSnapshot;
 use super::{PERF, PanelMode, SlotEdge, apply_control, export, hide_panel};
+use super::{fast_paths, pose, residency};
 use crate::App;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::diag_capture::LiveInspectStatus;
 use crate::palette::Pal;
+
+/// Lazily allocated live bar ring backing third-party `ui.perfChart` callers through upstream
+/// [`build_live_shape`]. Remains `None` (zero bytes, zero per-frame work) unless a plugin mounts
+/// a live bar chart.
+pub(crate) struct PluginLiveChart {
+    pub(crate) drawn_gen: Rc<Cell<u64>>,
+    ring: RefCell<LiveRing>,
+    ceil_ms: Cell<f32>,
+    last_seq: Cell<u64>,
+    budget_ms: f32,
+}
+
+impl PluginLiveChart {
+    pub(super) fn new(state: &PerfPanelState, drawn_seq: u64, budget_ms: f32) -> Self {
+        let live = Self {
+            drawn_gen: Rc::new(Cell::new(0)),
+            ring: RefCell::new(LiveRing::new()),
+            ceil_ms: Cell::new(state.ceil_ms()),
+            last_seq: Cell::new(u64::MAX),
+            budget_ms,
+        };
+        live.sync(state, drawn_seq, true);
+        live
+    }
+
+    pub(super) fn sync(&self, state: &PerfPanelState, drawn_seq: u64, force: bool) {
+        if !force && self.last_seq.get() == drawn_seq {
+            return;
+        }
+        let Ok(mut ring) = self.ring.try_borrow_mut() else {
+            return;
+        };
+        ring.clear();
+        for bar in state.live_ring_bars() {
+            ring.push(bar);
+        }
+        self.ceil_ms.set(state.ceil_ms());
+        self.last_seq.set(drawn_seq);
+        self.drawn_gen.set(self.drawn_gen.get().wrapping_add(1));
+    }
+
+    /// Paints a live chart into Rune's recycled [`Shape`] buffer using upstream `build_live_shape`.
+    pub(crate) fn build_shape(
+        &self,
+        kind: PerfChartKind,
+        theme: &PerfTheme,
+        size: [f32; 2],
+        scale: f32,
+        opts: &ChartOpts,
+        shape: Shape,
+    ) -> Shape {
+        let Ok(ring) = self.ring.try_borrow() else {
+            return shape;
+        };
+        build_live_shape(
+            kind,
+            &ring,
+            self.budget_ms,
+            self.ceil_ms.get(),
+            theme,
+            size,
+            scale,
+            opts,
+            shape,
+        )
+    }
+}
+
+/// Fast-path deferral for [`super::poll`]: while the panel is live and settled within
+/// `PERF_POLL_CADENCE_SECS` (`4 Hz`), skips `rune::time::now()`, `process::ingest_outside_lock()`,
+/// and `process::with_feed(...)` mutex locks without missing trigger freezes, Y-axis ceiling
+/// step-ups, due timers, or 3rd-party live charts.
+pub(super) fn try_defer_live_poll(
+    slot: &super::WindowPerf,
+    clock: f64,
+    app_changed: bool,
+    tx: &mut Tx,
+) -> bool {
+    use crate::shell::tick_cadence::{
+        PERF_POLL_WAKE_KEY, PerfPollEffect, PerfPollEvent, apply_wake, step_perf_poll_clock,
+    };
+    if slot.wake_slot.get() != super::WakeSlot::Synced {
+        return false;
+    }
+    let PanelLifecycle::Visible { capture_lease, timer, published, control_sync, .. } =
+        slot.state.lifecycle()
+    else {
+        return false;
+    };
+    if *control_sync != ControlSync::Clean || matches!(published, PublishedPhase::Initial) {
+        return false;
+    }
+    let frozen_now = slot.state.is_frozen();
+    if matches!(capture_lease, CaptureLease::Live) && frozen_now {
+        return false;
+    }
+    let timer_due = matches!(
+        *timer,
+        IdleTimer::TrailingFlush { due_clock } | IdleTimer::IdleSettle { due_clock }
+            if clock + 1e-6 >= due_clock
+    );
+    if timer_due {
+        return false;
+    }
+    let ceil_rose = published.snapshot().and_then(|s| s.window.ceil_ms).is_some_and(|prev| {
+        let c = slot.state.ceil_ms();
+        c.is_finite() && c > prev
+    });
+    if ceil_rose {
+        return false;
+    }
+    let mut poll_clock = slot.poll_clock.get();
+    let effect = step_perf_poll_clock(
+        &mut poll_clock,
+        PerfPollEvent::CheckDefer {
+            clock,
+            activity_seq: slot.activity_seq.get(),
+            frozen: frozen_now,
+            app_changed,
+            trailing_armed: matches!(*timer, IdleTimer::TrailingFlush { .. }),
+        },
+    );
+    slot.poll_clock.set(poll_clock);
+    match effect {
+        PerfPollEffect::Defer(wake) => {
+            apply_wake(tx, PERF_POLL_WAKE_KEY, wake);
+            if !frozen_now {
+                slot.sync_plugin_live(false);
+            }
+            true
+        }
+        PerfPollEffect::Run | PerfPollEffect::Done(_) => false,
+    }
+}
+
+/// Records the next live `perf::poll` cadence deadline and cancels any armed deferral wake.
+pub(super) fn record_live_poll_clock(
+    slot: &super::WindowPerf,
+    clock: f64,
+    wake_at: Option<f64>,
+    tx: &mut Tx,
+) {
+    use crate::shell::tick_cadence::{
+        PERF_POLL_WAKE_KEY, PerfPollEffect, PerfPollEvent, apply_wake, step_perf_poll_clock,
+    };
+    let mut poll_clock = slot.poll_clock.get();
+    let effect = step_perf_poll_clock(
+        &mut poll_clock,
+        PerfPollEvent::Completed { clock, activity_seq: slot.activity_seq.get(), wake_at },
+    );
+    slot.poll_clock.set(poll_clock);
+    if let PerfPollEffect::Done(wake) = effect {
+        apply_wake(tx, PERF_POLL_WAKE_KEY, wake);
+    }
+}
+
+/// Returns the lazy passive `El::shape_with_rev` live bar chart source for third-party
+/// `ui.perfChart` plugins (`Histogram`, `Alloc`, `TapeH`, `TapeV` on live non-seeded windows).
+pub(crate) fn live_chart_source(app: &App, kind: PerfChartKind) -> Option<Rc<PluginLiveChart>> {
+    if !kind.is_live_bar() {
+        return None;
+    }
+    let slot = app.kernel.slots.try_untracked(&PERF)?;
+    if slot.mode == PanelMode::Seeded || slot.state.is_frozen() {
+        return None;
+    }
+    let mut cell = slot.plugin_live.try_borrow_mut().ok()?;
+    let seq = slot.drawn_seq.get();
+    let live =
+        cell.get_or_insert_with(|| Rc::new(PluginLiveChart::new(&slot.state, seq, slot.budget_ms)));
+    live.sync(&slot.state, seq, false);
+    Some(Rc::clone(live))
+}
+
+/// Returns this window's immutable published snapshot without starting collection or sampling OS.
+pub fn snapshot_for_window(app: &App) -> Rc<PerfSnapshot> {
+    if let Some(slot) = app.kernel.slots.try_untracked(&PERF)
+        && let Some(panel) = slot.state.snapshot()
+    {
+        let observed = slot.mode == PanelMode::Seeded
+            || (slot.state.is_visible() && !slot.state.is_frozen());
+        let pose = if slot.mode == PanelMode::Seeded {
+            rune::present::PoseTelemetry::default()
+        } else {
+            slot.pose_telemetry.snapshot(slot.state.is_frozen())
+        };
+        // `PerfPanelState::fast_paths` is published together with `panel` (and synchronously by
+        // `control`), so it stays live, frozen-pinned, or cleared in lockstep with the snapshot.
+        let fast_paths = slot.state.fast_paths();
+        return Rc::new(PerfSnapshot::from_panel(
+            panel,
+            observed,
+            pose,
+            fast_paths,
+            slot.current_allocator(),
+        ));
+    }
+    Rc::new(PerfSnapshot::empty())
+}
+
+/// Snapshot publication revision for `Diagnostics.Perf()` / `Diagnostics.PerfSummary()`.
+pub fn pub_version(app: &App) -> u64 {
+    let Some(slot) = app.kernel.slots.try_untracked(&PERF) else {
+        return 0;
+    };
+    let rev = slot.state.pub_rev();
+    if slot.mode == PanelMode::Seeded { rev.max(1) } else { rev }
+}
+
+/// Per-window dependency revision read by `Dep::Perf`.
+pub fn dep_version(app: &App) -> u64 {
+    pub_version(app)
+}
 
 const PANEL_TITLE: &str = "OpenCode Performance";
 const PREF_NS: &str = "opencode.global.dat";
@@ -141,21 +364,38 @@ fn render_edge_inner(
     let vw = if vw.is_finite() && vw > 0.0 { vw } else { 1280.0 };
     let vh = if vh.is_finite() && vh > 0.0 { vh } else { 760.0 };
 
+    let effective = layout.effective_for_viewport(vw, vh);
+    let compact = effective.is_compact();
     let snap = slot.state.snapshot();
     let (win_rev, proc_rev, heap_live) = snap.as_ref().map_or((0, 0, None), |s| {
         (s.window.revision, s.process.revision, s.process.latest().and_then(|m| m.heap_live_bytes))
     });
     let pub_rev = slot.state.pub_rev();
-    let gauges = allocator_gauges(slot.current_allocator(), heap_live);
+    // Compact tape layouts (`BottomTape` / `RightTape` / forced compact) never render
+    // `attribution.gauges`, `attribution.spans`, or `stage_mode`; skip residency refresh and
+    // exclude them from `region_with` inputs so unrelated gauge/stage churn never busts tape chrome.
+    let gauges = (!compact).then(|| {
+        let cached_res = (slot.mode != PanelMode::Seeded)
+            .then(|| {
+                slot.cached_residency.borrow_mut().refresh(
+                    pub_rev,
+                    app,
+                    slot.frozen_residency,
+                    slot.state.is_frozen(),
+                )
+            })
+            .flatten();
+        residency::memory_gauges(slot.current_allocator(), heap_live, cached_res)
+    });
+    let gauges_slice = gauges.as_ref().map_or(&[][..], residency::MemoryGauges::as_slice);
+    let gauges_dig = gauges.as_ref().map_or(0, residency::MemoryGauges::digest);
     // Show cached host sub-spans strictly in expanded `RightFull`:
     // - `BottomTape` / `RightTape` (incl. auto-collapsed) never display host spans.
     // - Upstream `layout_full.rs:132` hides `BottomFull`'s 3-column `Cache` footer whenever
     //   `!ctx.attribution.spans.is_empty()`, so `BottomFull` passes `&[]` to keep `Cache` visible.
     // - `RightFull` (`layout_full.rs:304`) keeps its `Cache` footer alongside up to 4 spans.
     // - `CopySummary` still exports full live `recent_host_spans()` regardless of active layout.
-    let show_live_spans = slot.mode != PanelMode::Seeded
-        && layout == PerfLayout::RightFull
-        && !layout.is_forced_compact(vw, vh);
+    let show_live_spans = slot.mode != PanelMode::Seeded && effective == PerfLayout::RightFull;
     if show_live_spans {
         slot.cached_spans.borrow_mut().refresh(pub_rev, &slot.state);
     }
@@ -166,21 +406,52 @@ fn render_edge_inner(
 
     let close_hint = close_shortcut_hint(app);
     let export_busy = slot.export_gate.is_saving();
+    #[cfg(not(target_arch = "wasm32"))]
+    let live_inspect = (!app.window.is_settings()).then(|| {
+        let seeded = slot.mode == PanelMode::Seeded;
+        let status = if seeded {
+            LiveInspectStatus::Idle
+        } else {
+            crate::diag_capture::live_inspect_status(app)
+        };
+        (status, seeded)
+    });
+    #[cfg(target_arch = "wasm32")]
+    let live_inspect: Option<(u8, bool)> = None;
     let rtl = opencode_i18n::direction() == opencode_i18n::Direction::Rtl;
+    let locale_id = opencode_i18n::locale().id();
+    let stage_mode = (!compact).then(|| slot.state.stage_mode());
     let inputs = (
         layout,
-        slot.state.stage_mode(),
+        stage_mode,
         (pub_rev, win_rev, proc_rev),
-        export_busy,
+        (export_busy, live_inspect),
         (p.theme, p.generation, p.dark),
-        rtl,
+        (rtl, locale_id),
         (vw.to_bits(), vh.to_bits()),
-        (gauges.digest(), span_dig),
+        (gauges_dig, span_dig),
         close_hint.as_ref(),
     );
-    let theme = perf_theme(p);
     rune::region_with(region_key, inputs, || {
-        let attr = PerfAttribution { spans: spans_slice, gauges: gauges.as_slice() };
+        let theme = perf_theme(p);
+        let attr = PerfAttribution { spans: spans_slice, gauges: gauges_slice };
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some((status, seeded)) = live_inspect {
+            return live_inspect::render_edge_with_inspect(
+                &slot.state,
+                cx,
+                edge,
+                layout,
+                theme,
+                attr,
+                export_busy,
+                vw,
+                vh,
+                close_hint.as_ref(),
+                status,
+                seeded,
+            );
+        }
         let card = PerfPanel::new(&slot.state)
             .title(PANEL_TITLE)
             .theme(theme)
@@ -226,10 +497,19 @@ fn handle_action(app: &mut App, action: PerfAction, tx: &mut Tx) {
             let copied = app.kernel.slots.try_untracked(&PERF).and_then(|slot| {
                 let snap = slot.state.snapshot()?;
                 let heap_live = snap.process.latest().and_then(|m| m.heap_live_bytes);
-                let gauges = allocator_gauges(slot.current_allocator(), heap_live);
+                let res = (slot.mode != PanelMode::Seeded)
+                    .then(|| residency::export_snapshot(app, slot.frozen_residency, slot.state.is_frozen()))
+                    .flatten();
+                let gauges = residency::memory_gauges(slot.current_allocator(), heap_live, res);
                 let spans = slot.state.recent_host_spans();
                 let attr = PerfAttribution { spans: &spans, gauges: gauges.as_slice() };
-                Some(format_summary_text(Some(PANEL_TITLE), &snap, attr))
+                let mut text = format_summary_text(Some(PANEL_TITLE), &snap, attr);
+                residency::append_summary(&mut text, res);
+                fast_paths::append_summary(&mut text, slot.state.fast_paths().as_ref());
+                let pose_tel = (slot.mode != PanelMode::Seeded)
+                    .then(|| slot.pose_telemetry.snapshot(slot.state.is_frozen()));
+                pose::append_summary(&mut text, pose_tel.as_ref());
+                Some(text)
             });
             if let Some(text) = copied {
                 tx.copy(text);

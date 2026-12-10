@@ -147,8 +147,18 @@ impl App {
                 }
                 let cold = self.launch.cold_transcripts.contains_key(&id);
                 let stale = self.page_key(&id).updated > page.key.updated;
+                let revert_stale = if stale { None } else { self.pages.revert_replace.remove(&id) };
                 let slice = owned.as_deref().unwrap_or(&page.messages);
-                if !cold && !stale && self.transcripts.get(&id).is_some_and(|t| apart(t, slice)) {
+                if let Some(drop_ids) = revert_stale {
+                    let fresh_ids: std::collections::HashSet<&str> = slice.iter().map(Message::id).collect();
+                    self.transcript_edits.edit(&mut self.transcripts, &id, |t| {
+                        let had_cold = t.has_cold();
+                        t.clear_cold();
+                        let before = t.messages.len();
+                        t.messages.retain(|m| !drop_ids.contains(m.id()) || fresh_ids.contains(m.id()));
+                        ((had_cold || t.messages.len() != before).then_some(0), ())
+                    });
+                } else if !cold && !stale && self.transcripts.get(&id).is_some_and(|t| apart(t, slice)) {
                     let messages = owned.unwrap_or_else(|| page.messages.clone());
                     let meta = Page {
                         epoch: page.epoch,
@@ -284,7 +294,7 @@ impl App {
     fn read_unsettled(&self, key: &super::Key, first_id: Option<&str>) {
         let (Some(pool), Some(t), Some(first)) = (&self.pages.pool, self.transcripts.get(&key.id), first_id) else { return };
         for m in t.messages.iter().filter(|m| m.id() < first && unsettled(m)).take(REFRESH) {
-            pool.enqueue(Job { epoch: 0, key: key.clone(), cursor: Some(m.id().to_owned()), limit: 1, lane: super::Lane::Speculative, one: true, retry: super::worker::RetryState::Ready, preloaded: None });
+            pool.enqueue(Job { epoch: 0, key: key.clone(), cursor: Some(m.id().to_owned()), limit: 1, lane: super::Lane::Speculative, had_resident: false, one: true, retry: super::worker::RetryState::Ready, preloaded: None });
         }
     }
 }

@@ -24,7 +24,14 @@ const NAV_FADE: rune::Anim = opencode_ui::style::INSTANT;
 /// `RootSettings`'s groups: client preferences, server pages, plugin pages and about.
 pub fn groups(s: &dyn SettingsHost) -> Vec<Vec<Page>> {
     let client = vec![Page::General, Page::Appearance, Page::Notifications, Page::Shortcuts];
-    let mut server = vec![Page::Providers, Page::Models, Page::Extensions, Page::Projects, Page::Worktrees, Page::Servers];
+    let mut server = vec![Page::Providers, Page::Models];
+    if s.settings().model_roles() {
+        server.push(Page::Roles);
+    }
+    if s.env_secrets_flag(&s.settings_pages().server.key) == Some(true) {
+        server.push(Page::Secrets);
+    }
+    server.extend([Page::Extensions, Page::Projects, Page::Worktrees, Page::Servers]);
     let mut plugins = Vec::new();
     let mut last = Vec::new();
     for p in s.plugin_pages() {

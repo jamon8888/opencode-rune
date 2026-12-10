@@ -47,7 +47,14 @@ pub fn parse_session(p: &Value) -> SessionInfo {
 }
 
 pub fn parse_sessions(v: &Value) -> Vec<SessionInfo> {
-    v["data"].as_array().or_else(|| v.as_array()).into_iter().flatten().map(parse_session).collect()
+    let Some(arr) = v["data"].as_array().or_else(|| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        out.push(parse_session(item));
+    }
+    out
 }
 
 pub(super) fn tool_status_str(s: &str) -> ToolStatus {
@@ -77,18 +84,21 @@ fn parse_part(c: &Value) -> Option<Part> {
             let content = &state["content"];
             let err = state["error"]["message"].as_str().or_else(|| state["error"].as_str()).map(Box::from);
             let ran = c["time"]["ran"].as_i64().or_else(|| c["time"]["created"].as_i64());
-            let payload = ToolPayload::from_values(
+            let status = tool_status(&state["status"]);
+            let settled = matches!(status, ToolStatus::Completed | ToolStatus::Error);
+            let payload = ToolPayload::from_values_settled(
                 name,
                 &state["input"],
                 &state["metadata"],
                 tool::extract_tool_output(content),
                 err,
                 ran,
+                settled,
             );
             Part::tool(
                 c["id"].as_str().unwrap_or(""),
                 name,
-                tool_status(&state["status"]),
+                status,
                 parse_attachments(content),
                 payload,
             )
@@ -105,6 +115,10 @@ pub fn parse_message(m: &Value) -> Option<Message> {
             let files = parse_user_attachments(&m["files"]);
             if !files.is_empty() {
                 set_user_files(&id, files);
+            }
+            let secrets = super::parse_attached_secrets(&m["metadata"]);
+            if !secrets.is_empty() {
+                super::set_user_secrets(&id, secrets);
             }
             let text = s(&m["text"]);
             // The mentions' offsets count from the user's own words (`request.ts`), which quotes

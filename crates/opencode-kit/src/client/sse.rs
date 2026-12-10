@@ -135,16 +135,23 @@ impl FrameAccumulator {
     }
 }
 
+#[cold]
+#[inline(never)]
 fn too_large() -> WireError {
     WireError::new("GET", "/api/event", WireKind::TooLarge { limit: FRAME_LIMIT as u64, length: None })
+}
+
+#[cold]
+#[inline(never)]
+fn invalid_json_err(err: serde_json::Error) -> WireError {
+    WireError::new("GET", "/api/event", WireKind::Dropped(format!("invalid JSON in event stream: {err}")))
 }
 
 /// Parses one complete SSE JSON payload (`packages/client/src/promise/generated/client.ts:503-518`).
 /// Invalid JSON returns a stream error so the worker reconnects and resyncs; empty `type` and
 /// `server.heartbeat` return `Ok(None)`.
 fn parse_payload(payload: &str) -> Result<Option<Incoming>, WireError> {
-    let mut v = crate::json::from_str::<Value>(payload)
-        .map_err(|e| WireError::new("GET", "/api/event", WireKind::Dropped(format!("invalid JSON in event stream: {e}"))))?;
+    let mut v = crate::json::from_str::<Value>(payload).map_err(invalid_json_err)?;
     let ty = v["type"].as_str().unwrap_or("").to_owned();
     if ty.is_empty() || ty == "server.heartbeat" {
         return Ok(None);
@@ -280,7 +287,7 @@ impl Server {
     /// (45 s) per-read timeout.
     pub(super) fn events(&self, stream: &streams::Stream, epoch: u64, state: &mut worker::StreamState) -> Result<(), WireError> {
         use crate::wire_error::{read_failure, transport};
-        use worker::{Handshake, StreamEffect, StreamEvent, StreamState, stream_step};
+        use worker::{FrameDelivery, StreamEvent, StreamState, deliver_frame_effects, stream_step};
 
         let down = |kind: WireKind| WireError::new("GET", "/api/event", kind);
         let handshake_deadline = Instant::now() + worker::CONNECT_TIMEOUT;
@@ -389,38 +396,12 @@ impl Server {
                     return Err(err);
                 }
             };
-            let connected = matches!(&event, Incoming::Event { ty, .. } if ty == "server.connected");
-            let mut pending_frame = Some(event);
-            let mut delivered = false;
-            for effect in stream_step(state, StreamEvent::Frame { connected, now: Instant::now() }) {
-                match effect {
-                    StreamEffect::DeliverHandshake(h) => {
-                        *gate.lock().unwrap_or_else(|e| e.into_inner()) = HandshakeGate::Open;
-                        let msg = match h {
-                            Handshake::Opened => Incoming::Opened,
-                            Handshake::Reconnected => Incoming::Reconnected,
-                        };
-                        if stream.inbox.send(msg).is_err() {
-                            stream_step(state, StreamEvent::Closed);
-                            return Ok(());
-                        }
-                        delivered = true;
-                    }
-                    StreamEffect::DeliverFrame => {
-                        if let Some(msg) = pending_frame.take() {
-                            if stream.inbox.send(msg).is_err() {
-                                stream_step(state, StreamEvent::Closed);
-                                return Ok(());
-                            }
-                            delivered = true;
-                        }
-                    }
-                    StreamEffect::RejectHandshake(err) => return Err(err),
-                    _ => {}
-                }
-            }
-            if delivered {
-                (stream.wake)();
+            match deliver_frame_effects(state, event, &stream.inbox, || {
+                *gate.lock().unwrap_or_else(|e| e.into_inner()) = HandshakeGate::Open;
+            })? {
+                FrameDelivery::InboxClosed => return Ok(()),
+                FrameDelivery::Delivered(true) => (stream.wake)(),
+                FrameDelivery::Delivered(false) => {}
             }
         }
         Err(down(WireKind::Dropped("the stream ended".into())))

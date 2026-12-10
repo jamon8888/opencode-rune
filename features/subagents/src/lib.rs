@@ -22,7 +22,7 @@ use std::collections::HashSet;
 
 use opencode_kit::model::{SessionInfo, Transcript};
 use rune::{Edge, Effect, El, KeyEvent, Reveal, SpringPair, Transition, Tx, col, el, row, text};
-use rune_knobs::{Knob, Knobs};
+use rune_knobs::Knobs;
 use session_view::focus::FocusExt;
 use session_view::inline::InlineSwap;
 use session_view::odometer::odometer;
@@ -30,17 +30,12 @@ use session_view::palette::{Elevate as _, Pal};
 use session_view::roll::SLIDE;
 use session_view::style::{INSTANT, UI, activity_ring_sized};
 
-pub use session_view::knobs::CAPSULE_RADIUS;
+pub use session_view::knobs::{CAPSULE_FILL, CAPSULE_RADIUS, CAPSULE_RING};
 pub use session_view::subagent_card::{elapsed, run_time};
 pub use shells::follow as shell_follow;
 pub use shells::tail as shell_tail;
 pub use shells::view as shells_view;
 pub use shells::{JobListReply, Shell, Shells, StopTarget, SubagentJob, SubagentReply, SubagentRequest, apply_reply, execute_request};
-
-/// The subagent capsule's fill: 1 is Desktop's (the composer's surface), 0 a bare hairline.
-pub const CAPSULE_FILL: Knob = Knob::new("Capsule fill", 0.0, 1.0, 1.0).about("How solid the subagent capsule fill is");
-/// Its hairline: 1 is Desktop's raised ring (the composer's), 0 the faint muted border.
-pub const CAPSULE_RING: Knob = Knob::new("Capsule ring", 0.0, 1.0, 1.0).about("Strength of the subagent capsule hairline");
 
 /// A composer pill's height (`composer-lane.css:7`).
 pub const CHIP_H: f32 = session_view::jump::CHIP_H;
@@ -107,8 +102,8 @@ pub trait SubagentsHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback 
     fn running_sessions_version(&self) -> Option<u64> {
         None
     }
-    /// Monotonic version of `sessions()` when tracked by the host.
-    fn session_infos_version(&self) -> Option<u64> {
+    /// Monotonic `(cell_id, version)` stamp of `sessions()` when tracked by the host.
+    fn session_infos_version(&self) -> Option<(u64, u64)> {
         None
     }
     /// Set of currently running session IDs.
@@ -265,19 +260,50 @@ pub fn child_of<'a>(host: &'a dyn SubagentsHost, parent: &str, named: Option<&'a
     })
 }
 
-/// Toggles the activity capsule popover and notifies the host and popover motion system.
+/// Toggles the activity capsule popover and notifies the host and popover motion system when
+/// open state actually changed.
 pub fn toggle_activity(host: &mut dyn SubagentsHost, tx: &mut Tx) {
-    let next = !host.shells().activity.is_open();
-    shells::set_open(host, next);
+    let was_open = host.shells().activity.is_open();
+    shells::set_open(host, !was_open);
     let open = host.shells().activity.is_open();
-    host.on_activity_toggled(open);
-    session_view::popover::motion::toggled(host.knobs(), tx, open);
+    if open != was_open {
+        host.on_activity_toggled(open);
+        session_view::popover::motion::toggled(host.knobs(), tx, open);
+    }
 }
 
 /// Whether the activity capsule currently has any running work to show for session `id`.
 pub fn has_capsule(host: &dyn SubagentsHost, id: &str) -> bool {
     let (subs, scr, sh) = counts(host, id);
     subs + scr + sh > 0
+}
+
+/// The counts the capsule shows: the session's live counts, kept steady across the rapid
+/// back-to-back shells of a running turn (see `shells::capsule`), or the live ones at once
+/// while its list is open, which always tells the truth.
+pub fn counts(host: &dyn SubagentsHost, id: &str) -> (usize, usize, usize) {
+    if !host.background_activity_enabled() {
+        return (0, 0, 0);
+    }
+    if host.shells().activity.is_open() {
+        return live_counts(host, id);
+    }
+    host.shells()
+        .capsule_counts(host.server_scope(), id)
+        .unwrap_or_else(|| live_counts(host, id))
+}
+
+/// The session's counts as the shells, scripts and subagents stand right now.
+pub(crate) fn live_counts(host: &dyn SubagentsHost, id: &str) -> (usize, usize, usize) {
+    let subs = running_subagents(host, id);
+    let scr = jobs::scripts(host, id);
+    let sh = shells::running_for(host, id);
+    let (extra_scr, extra_sh) = match &host.shells().activity.panel {
+        activity::Panel::Script { script, .. } if script.session == id && !scr.iter().any(|s| s.id == script.id) => (1, 0),
+        activity::Panel::Shell { shell, .. } if shell.session == id && !sh.iter().any(|r| r.id == shell.id) => (0, 1),
+        _ => (0, 0),
+    };
+    (subs.len(), scr.len() + extra_scr, sh.len() + extra_sh)
 }
 
 /// "2 subagents · 1 script · 1 shell" over the composer while anything below the session or one
@@ -293,19 +319,9 @@ pub fn capsule<H: SubagentsHost + 'static>(host: &H, p: &Pal, id: &str) -> Optio
     Some(build_capsule_shell(host, p, id, subs, scr, sh).on_press(|s: &mut H, tx: &mut Tx| toggle_activity(s, tx)))
 }
 
-/// The capsule's counts: running subagents, background scripts, and background shells with the
-/// one its list shows.
-pub fn counts(host: &dyn SubagentsHost, id: &str) -> (usize, usize, usize) {
-    let subs = running_subagents(host, id);
-    let scr = jobs::scripts(host, id);
-    let sh = shells::running_for(host, id);
-    let extra = if host.active_session_id() == Some(id) {
-        usize::from(shells::held_for(host, &subs, &scr, &sh))
-    } else {
-        usize::from(shells::held(host))
-    };
-    (subs.len(), scr.len(), sh.len() + extra)
-}
+/// How fast an outgoing activity group (and the separator before it) fades, ahead of the
+/// pill's `SLIDE` width shrink so its clipped right edge never cuts through the words.
+const CAPSULE_EXIT: rune::Spring = rune::Spring::new(0.1, 0.0);
 
 struct CapsuleStyle<'a> {
     p: &'a Pal,
@@ -346,37 +362,33 @@ fn capsule_group(st: &CapsuleStyle<'_>, key: &str, label: &str, n: usize, traili
     }
     if let Some(sep) = trailing_sep {
         let mut sep_el = text(sep.to_owned()).key("sep").px(8.0).font(UI).color(p.faint);
-        if seen {
-            sep_el = if reduced {
-                sep_el.transition(Transition::opacity())
-            } else {
-                sep_el.transition(
-                    Transition::opacity()
-                        .springs(SpringPair::new(SLIDE, SLIDE))
-                        .hold_layout(),
-                )
-            };
-        }
-        grp = grp.child(sep_el);
-    }
-    if seen {
-        if reduced {
-            grp = grp.transition(Transition::opacity());
-        } else {
-            // Trailing groups fade cleanly behind the pill's clipped right edge on both add and
-            // remove; front/middle groups use a tight 8 pt leading wipe while gliding.
-            let fade = Effect { opacity: 0.0, ..Effect::IDENTITY };
-            let wipe = Effect {
-                reveal: Some(Reveal { edge: Edge::Leading, feather: 8.0 }),
-                ..Effect::IDENTITY
-            };
-            let effect = if is_trailing { fade } else { wipe };
-            grp = grp.transition(
-                Transition { insertion: effect, removal: effect, ..Transition::identity() }
-                    .springs(SpringPair::new(SLIDE, SLIDE))
+        if seen && !reduced {
+            sep_el = sep_el.transition(
+                Transition::opacity()
+                    .springs(SpringPair::new(SLIDE, CAPSULE_EXIT))
                     .hold_layout(),
             );
         }
+        grp = grp.child(sep_el);
+    }
+    if seen && !reduced {
+        // Trailing groups fade cleanly behind the pill's clipped right edge on both add and
+        // remove; front/middle groups use a tight 8 pt leading wipe while gliding.
+        let fade = Effect { opacity: 0.0, ..Effect::IDENTITY };
+        let wipe = Effect {
+            reveal: Some(Reveal { edge: Edge::Leading, feather: 8.0 }),
+            ..Effect::IDENTITY
+        };
+        let effect = if is_trailing { fade } else { wipe };
+        // A trailing group fades out on `CAPSULE_EXIT`, well before the pill's width glide
+        // (`SLIDE`) brings its clipped right edge in: at the same speed the clip sliced
+        // "1 script · 1 she" mid-frame while the words were still leaving.
+        let exit = if is_trailing { CAPSULE_EXIT } else { SLIDE };
+        grp = grp.transition(
+            Transition { insertion: effect, removal: effect, ..Transition::identity() }
+                .springs(SpringPair::new(SLIDE, exit))
+                .hold_layout(),
+        );
     }
     grp
 }
@@ -475,7 +487,7 @@ pub fn panel<H: SubagentsHost + 'static>(host: &H, p: &Pal, id: &str) -> Option<
     if !host.shells().activity.is_open() {
         return None;
     }
-    if host.shells().activity.shown().is_some() {
+    if host.shells().activity.is_detail() {
         return shells_view::panel(host, p, id);
     }
     let layout = prepare_panel_layout(host, id)?;
@@ -551,8 +563,8 @@ fn prepare_panel_layout(host: &dyn SubagentsHost, id: &str) -> Option<PanelLayou
     // Panel inset 4 + hairline 0.5, row inset 4, then the mark, the task (or command) and the
     // shared trailing column, 6 after the mark and 2 (`6 + END_GAP_EXTRA`) before the column.
     let natural = 2.0 * (PANEL_PAD + 0.5 + 4.0) + 16.0 + 6.0 + span + 6.0 + shells_view::END_GAP_EXTRA + shells_view::panel_end_w(time_w);
-    // A list with shells opens as wide as a shell's panel, so drilling into one doesn't jump.
-    let width = if shell_items.is_empty() { natural.clamp(PANEL_MIN_W, PANEL_W).ceil() } else { PANEL_W };
+    // A list with scripts or shells opens as wide as the detail panel, so drilling in doesn't jump.
+    let width = if scripts.is_empty() && shell_items.is_empty() { natural.clamp(PANEL_MIN_W, PANEL_W).ceil() } else { PANEL_W };
     let n = items.len() + scripts.len() + shell_items.len();
     let sep_h = if !items.is_empty() && (!scripts.is_empty() || !shell_items.is_empty()) { 9.0 } else { 0.0 };
     let h = (n as f32 * panel_row() + sep_h + 2.0 * PANEL_PAD).min(PANEL_MAX_H);

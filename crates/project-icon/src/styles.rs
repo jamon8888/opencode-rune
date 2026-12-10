@@ -180,11 +180,6 @@ impl Style {
         Self::NAMES[self as usize]
     }
 
-    /// A style by name, ignoring case.
-    pub fn from_name(name: &str) -> Option<Style> {
-        Self::ALL.into_iter().find(|s| s.name().eq_ignore_ascii_case(name))
-    }
-
     /// Drawn with a letter on top.
     pub fn lettered(self) -> bool {
         matches!(self, Style::Desktop | Style::Monogram)
@@ -384,7 +379,8 @@ pub(crate) fn draw(p: &Palette, seed: &str, variant: usize, look: &Look, size_pt
                     let k = 13 * i as u32;
                     let (bx, by) = (0.1 + 0.8 * unit(h, k), 0.1 + 0.8 * unit(h, k + 7));
                     let r = 0.32 + 0.2 * unit(h, (k + 29) % 48);
-                    let t = (-((u - bx).powi(2) + (v - by).powi(2)) / (r * r)).exp();
+                    let (du, dv) = (u - bx, v - by);
+                    let t = (-(du * du + dv * dv) / (r * r)).exp();
                     col = lerp(col, ink, 0.8 * t);
                 }
                 col

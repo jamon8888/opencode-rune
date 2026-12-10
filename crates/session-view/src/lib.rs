@@ -14,7 +14,6 @@ pub use opencode_ui::keymap::base as keymap;
 pub use opencode_ui::{dialog, focus, inline, keycap, odometer, palette, portal, roll, scroller, sheet, themes};
 
 pub mod activity;
-pub mod agent_start;
 pub mod arrivals;
 pub mod compaction;
 pub mod composer;
@@ -28,6 +27,7 @@ pub mod fold;
 pub mod follow;
 pub mod genui;
 pub mod images;
+pub mod media;
 mod video;
 pub mod jump;
 pub mod knobs;
@@ -59,6 +59,24 @@ pub use timeline::user_markdown;
 pub fn trim_caches_at_rest(keep_sessions: Option<&[&str]>, full_rest: bool) {
     timeline::rest_trim(keep_sessions, full_rest);
     tools::rest_trim(keep_sessions, full_rest);
+}
+
+/// Active 30-second UI-thread TLS trim: retains per-session timeline caches and execute-code
+/// `VIEWABLE` sets against all open/kept sessions (preserving 0 ms tab switches and keeping
+/// visible active tool diffs warm; tool byte LRUs trim on 5-minute maintenance and full rest).
+pub fn trim_caches_active(keep_sessions: &[&str]) {
+    timeline::retain_sessions(keep_sessions);
+    tools::plain::retain_viewable_sessions(keep_sessions);
+}
+
+/// Immediately drops closed or hibernated `session_ids` from UI-thread timeline and execute-code
+/// TLS caches (`projection`, `turn_cache`, `group_hash`, `stamp_cache`, `turn_of`, `VIEWABLE`).
+pub fn forget_sessions(session_ids: &[String]) {
+    if session_ids.is_empty() {
+        return;
+    }
+    timeline::forget_sessions(session_ids);
+    tools::plain::forget_viewable_sessions(session_ids);
 }
 pub mod user_parts;
 pub mod user_quotes;
@@ -323,10 +341,20 @@ pub trait TimelineHost: Sized + 'static {
     }
     /// Desktop supplies contextual actions and resolves media on the session's own machine.
     fn reply_link_menu(&mut self, _url: &str, _press: rune::PointerPress, _tx: &mut Tx) -> bool { false }
-    fn reply_video_source(&self, _url: &str) -> Option<String> { None }
-    fn load_reply_video(&mut self, _url: &str, _tx: &mut Tx) -> Option<String> { None }
+    /// Settings › Experimental › Media in the timeline (`general.transcriptMedia`, `opencode#68464`).
+    fn transcript_media(&self) -> bool { false }
+    fn reply_video_source(&self, _session: &str, _url: &str) -> Option<String> { None }
+    fn load_reply_video(&mut self, _session: &str, _url: &str, _tx: &mut Tx) -> Option<String> { None }
+    /// Lexical pre-check for a video or audio file named in reply inline code (zero disk/network I/O).
+    fn reply_media_source(&self, _session: &str, _path: &str, _folder: Option<&str>, _lookup: bool) -> Option<String> { None }
+    /// Verifies and resolves a video or audio file strictly on an explicit user click on Play.
+    fn load_reply_media(&mut self, _session: &str, _path: &str, _folder: Option<&str>, _lookup: bool, _tx: &mut Tx) -> Option<String> { None }
 
     fn open_link(&mut self, _url: &str, _tx: &mut Tx) {}
+    /// Opens a validated external URL in the user's browser (`platform.openExternal`, `<a target="_blank">`).
+    fn open_external(&mut self, url: &str, tx: &mut Tx) {
+        self.open_link(url, tx);
+    }
     /// A right-click in the timeline on `at`: a message, an image, or an image in a message.
     /// By default an image gets its own items (`images::menu`) and a message nothing.
     fn context_menu(&mut self, at: images::menu::MenuAt, press: rune::PointerPress, tx: &mut Tx) {
@@ -353,14 +381,21 @@ pub trait TimelineHost: Sized + 'static {
     fn reply_link_help(_url: &str) -> Option<String> {
         None
     }
+    /// Changes whenever [`TimelineHost::reply_link_help`] may return a different tooltip for the
+    /// same URL (for example when the open session's directory or known file list changes).
+    /// Returning `None` leaves Markdown link tooltips unkeyed so custom dynamic implementations
+    /// stay fresh without explicit invalidation.
+    fn reply_link_help_version() -> Option<u64> {
+        None
+    }
     /// The inline code in finished reply `body` that names a file the host found, mapped to an
     /// optional hover tooltip shown when the resolved target differs from what was written
     /// (Desktop's `markInlineCode`); `None` while there is none or the reply streams.
-    fn code_links(&self, _body: &str, _live: bool) -> Option<std::rc::Rc<std::collections::HashMap<String, Option<String>>>> {
+    fn code_links(&self, _session: &str, _body: &str, _live: bool) -> Option<std::rc::Rc<std::collections::HashMap<String, Option<String>>>> {
         None
     }
     /// Changes whenever a [`TimelineHost::code_links`] answer may have, so rows with code build again.
-    fn code_links_version(&self) -> u64 {
+    fn code_links_version(&self, _session: &str) -> u64 {
         0
     }
     /// A reply's Markdown as the host wants it drawn, e.g. its own ids made links; `None` draws
@@ -388,6 +423,11 @@ pub trait TimelineHost: Sized + 'static {
         } else {
             model.id.clone()
         }
+    }
+    /// If switching from `previous` to `model` is a speed change on the same base model, returns
+    /// `Some(Some(speed_id))` for a named speed or `Some(None)` for standard speed (`opencode#69456`).
+    fn model_speed_switch(&self, _model: &ModelRef, _previous: &ModelRef) -> Option<Option<String>> {
+        None
     }
     /// A button beside call `call`'s row in session `session`: it opens what the call touched in
     /// the host's side panel (a read file at its lines); `None` for none. A press on the row
@@ -585,10 +625,36 @@ pub trait TimelineHost: Sized + 'static {
     fn lane_align(&self) -> jump::Align {
         jump::Align::Start
     }
+    /// Whether a raised composer-surface card (`Pal::ring_out(p.bg_base)` + `p.raised`) sits
+    /// directly below `timeline-area`'s bottom edge, so `JumpStyle::ComposerTab` can dock flush
+    /// onto its top rim; `false` falls back to a self-contained closed capsule.
+    fn composer_rim_card(&self) -> bool {
+        false
+    }
     /// Settings › Preferences › Timeline width: the column the timeline draws at.
     fn content_width(&self) -> f32 {
         style::CONTENT_W
     }
+    /// Pending primary-session `env-secret` form matching `call_id` or `name` (`request_secret`).
+    fn secret_form_pending(&self, _call_id: &str, _name: &str) -> Option<dock::secret::PendingSecretForm> {
+        None
+    }
+    /// Ephemeral masked-input draft for pending `env-secret` form `form_id`.
+    fn secret_draft(&self, _form_id: &str) -> Option<&dock::secret::Draft> {
+        None
+    }
+    /// Mutable ephemeral draft for pending `env-secret` form `form_id`, initializing with `default_scope`.
+    fn secret_draft_mut(
+        &mut self,
+        _form_id: &str,
+        _default_scope: opencode_kit::model::EnvSecretScope,
+    ) -> Option<&mut dock::secret::Draft> {
+        None
+    }
+    /// Saves a write-only environment secret and replies to its `env-secret` form.
+    fn secret_save(&mut self, _req: dock::secret::SaveRequest, _tx: &mut Tx) {}
+    /// Dismisses/cancels a pending `env-secret` form.
+    fn secret_dismiss(&mut self, _form_id: &str, _tx: &mut Tx) {}
 }
 
 /// Full timeline region: virtualized message stack, linear bottom fade, live overlay scroll bar,
@@ -655,6 +721,7 @@ pub fn poll_math<S: TimelineHost>(s: &S) -> bool {
 /// All ⌥⇧⌘K knob groups owned by `session-view`.
 pub const KNOB_GROUPS: &[rune_knobs::Group] = &[
     knobs::TIMELINE_GROUP,
+    jump::GROUP,
     knobs::TILES,
     knobs::TABLES,
     disclosure::GROUP,

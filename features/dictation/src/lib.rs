@@ -30,7 +30,7 @@ mod watch;
 
 use std::cell::{Cell, OnceCell};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 
 pub use hex_client::{Fix, Heard, Presence, Problem};
 use hex_client::Cmd;
@@ -115,6 +115,8 @@ pub struct Dictation {
     pub(crate) phase: Phase,
     /// What Hex's threads heard, tagged with their recording.
     heard: Arc<Mutex<Vec<(Attempt, Heard)>>>,
+    /// Shared window waker slot so a pre-frame-0 recording adopts the waker once ready.
+    waker: Arc<OnceLock<Waker>>,
     pub(crate) seq: Seq,
     /// Seconds the fake takes to start.
     pub(crate) prepare: f64,
@@ -131,6 +133,7 @@ impl Default for Dictation {
             watching: Cell::new(false),
             phase: Phase::Idle,
             heard: Arc::default(),
+            waker: Arc::default(),
             seq: Seq::default(),
             prepare: 0.0,
             stall,
@@ -148,6 +151,7 @@ impl Dictation {
             watching: Cell::new(false),
             phase: Phase::Idle,
             heard: Arc::default(),
+            waker: Arc::default(),
             seq: Seq::default(),
             prepare: 0.0,
             stall,
@@ -181,6 +185,16 @@ impl Dictation {
             Phase::Failed { problem, .. } => Some(&problem.says),
             _ => None,
         }
+    }
+
+    /// True when dictation has an active recording, a visible error banner, or a Hex presence
+    /// update waiting to be applied.
+    pub fn needs_poll(&self) -> bool {
+        if self.active() || self.error().is_some() {
+            return true;
+        }
+        self.watching.get()
+            && self.backend.get().is_some_and(|b| b.watch(None) != self.presence)
     }
 
     /// The mic shows while Hex is there, or always where a press offers its download.
@@ -242,7 +256,6 @@ pub fn cancel(host: &mut dyn DictationHost) {
 
 /// Toggles dictation from a toolbar press (non-generic handler for the mic/stop button).
 pub fn toggle(host: &mut dyn DictationHost, tx: &mut Tx) {
-    tx.instant();
     tx.follow_edge();
     let now = tx.clock();
     run(host, Event::Toggle { now, held: false }, Some(tx));
@@ -277,22 +290,31 @@ pub fn apply_fix(host: &mut dyn DictationHost, fix: Fix, tx: &mut Tx) {
     }
 }
 
-/// Steps the machine and carries out its effect; whether it took the event.
-fn run(host: &mut dyn DictationHost, event: Event, tx: Option<&mut Tx>) -> bool {
+/// Steps the machine and carries out its effect; returns `(took, submitted)`.
+fn run(host: &mut dyn DictationHost, event: Event, tx: Option<&mut Tx>) -> (bool, bool) {
     ensure_backend(host);
     let (took, effect) = step(host.dictation_mut(), event);
     match effect {
         Some(Effect::Start(attempt)) => {
-            let wake = host.dictation_waker();
+            if host.dictation().waker.get().is_none()
+                && let Some(wake) = host.dictation_waker()
+            {
+                let _ = host.dictation().waker.set(wake);
+            }
             let d = host.dictation_mut();
             if let Some(Backend::Hex { file, support }) = d.backend.get() {
                 let (cmd, rx) = mpsc::channel();
-                let (file, support, heard) = (file.clone(), support.clone(), d.heard.clone());
-                let wakes = wake.is_some();
+                let (file, support, heard, waker) = (
+                    file.clone(),
+                    support.clone(),
+                    d.heard.clone(),
+                    d.waker.clone(),
+                );
+                let wakes = waker.get().is_some();
                 std::thread::spawn(move || {
                     hex_client::dictate(&file, &support, SOURCE, &rx, &mut |h| {
                         heard.lock().unwrap_or_else(|e| e.into_inner()).push((attempt, h));
-                        if let Some(wake) = &wake {
+                        if let Some(wake) = waker.get() {
                             wake();
                         }
                     });
@@ -312,10 +334,16 @@ fn run(host: &mut dyn DictationHost, event: Event, tx: Option<&mut Tx>) -> bool 
             insert(host, &words);
             if let Some(tx) = tx {
                 if let Some(kind) = send {
-                    host.submit_prompt(kind, tx);
-                } else {
+                    // A dictated send is poll-driven, outside the composer's own submit path:
+                    // mark this commit animated and pinned here, before the real send gets to
+                    // override with tx.instant() under Reduce Motion or a still timeline.
+                    tx.animated();
                     tx.follow_edge();
+                    host.submit_prompt(kind, tx);
+                    return (took, true);
                 }
+                tx.animated();
+                tx.follow_edge();
             }
         }
         Some(Effect::TimedOut { words, cancel }) => {
@@ -324,27 +352,40 @@ fn run(host: &mut dyn DictationHost, event: Event, tx: Option<&mut Tx>) -> bool 
                 let _ = cmd.send(Cmd::Cancel).ok();
             }
             insert(host, &words);
+            if let Some(tx) = tx {
+                tx.animated();
+                tx.follow_edge();
+            }
         }
         None => {}
     }
-    took
+    (took, false)
 }
 
 /// Send or ⏎ (`kind` for ⌘⏎ / Alt+⏎): while it listens, finishes and sends with the words, as the
 /// iOS app's Send does; while the words come, waits for them. True when dictation took it.
-pub fn submit(host: &mut dyn DictationHost, kind: SubmitKind) -> bool {
-    if dismiss_error(host) {
-        return false;
+pub fn submit(host: &mut dyn DictationHost, kind: SubmitKind, tx: &mut Tx) -> bool {
+    // Send collapses an active status line (Preparing… to the finishing one, or a failure
+    // cleared) while the composer itself does not move, so this commit owns the edge: carry
+    // any pinned timeline rows down with it. A real send still overrides with tx.instant().
+    let collapsing = matches!(host.dictation().phase, Phase::Starting { .. } | Phase::Failed { .. });
+    let took = if dismiss_error(host) {
+        false
+    } else {
+        let now = host.clock();
+        run(host, Event::Submit { now, kind }, None).0
+    };
+    if collapsing {
+        tx.animated();
+        tx.follow_edge();
     }
-    let now = host.clock();
-    run(host, Event::Submit { now, kind }, None)
+    took
 }
 
 /// ⇧⌘M starts or finishes; while a recording is on, Esc throws it away.
 pub fn key(host: &mut dyn DictationHost, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if host.is_dictate_bind(ev, tx) {
         if !tx.key_repeat() {
-            tx.instant();
             tx.follow_edge();
             let now = tx.clock();
             run(host, Event::Toggle { now, held: true }, Some(tx));
@@ -352,7 +393,6 @@ pub fn key(host: &mut dyn DictationHost, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     if ev.key == Key::Escape && host.dictation().active() {
-        tx.instant();
         tx.follow_edge();
         cancel(host);
         return true;
@@ -376,44 +416,52 @@ pub fn key_up(host: &mut dyn DictationHost, ev: &KeyEvent, tx: &mut Tx) -> bool 
         return false;
     }
     let now = tx.clock();
-    let was = host.dictation().recording();
     tx.follow_edge();
     run(host, Event::Release { now }, Some(tx));
-    if was && !host.dictation().recording() {
-        tx.instant();
-    }
     true
 }
 
 /// Each frame: looks for Hex, follows Hex's thread, and puts Hex's words at the caret.
 pub fn poll(host: &mut dyn DictationHost, now: f64, tx: &mut Tx) -> bool {
-    let mut changed = false;
+    let mut presence_changed = false;
     // The watcher's look, once the toolbar has started it: one atomic load, no file. Written
     // only when it moved, and nothing else is until a recording runs.
     if host.dictation().watching.get() {
         let presence = resolve_backend(&*host).watch(None);
         if presence != host.dictation().presence {
             host.dictation_mut().presence = presence;
-            changed = true;
+            presence_changed = true;
         }
     }
     if let Phase::Failed { until: Some(t), .. } = host.dictation().phase {
+        let mut dismissed = false;
         if now + 1e-9 >= t {
-            changed |= dismiss_error(host);
+            dismissed = dismiss_error(host);
         } else {
             tx.wake_at(t.max(now + 0.001));
         }
-        if changed {
+        if dismissed {
+            tx.animated();
             tx.follow_edge();
         }
-        return changed;
+        return presence_changed || dismissed;
     }
     if host.dictation().rec().is_none() {
-        return changed;
+        return presence_changed;
+    }
+    if host.dictation().rec().is_some_and(Rec::needs_waker) {
+        if host.dictation().waker.get().is_none()
+            && let Some(wake) = host.dictation_waker()
+        {
+            let _ = host.dictation().waker.set(wake);
+        }
+        if host.dictation().waker.get().is_some() {
+            step(host.dictation_mut(), Event::WakerReady);
+        }
     }
     let (attempt, since, fake, starting, prepare, wakes, words_due, gives_up, mut heard) = {
         let d = host.dictation();
-        let Some(rec) = d.rec() else { return changed };
+        let Some(rec) = d.rec() else { return presence_changed };
         let (attempt, since, fake, wakes) = (rec.attempt, rec.since, rec.is_fake(), rec.wakes());
         let heard: Vec<Heard> = d
             .heard
@@ -463,20 +511,26 @@ pub fn poll(host: &mut dyn DictationHost, now: f64, tx: &mut Tx) -> bool {
     if next.is_finite() {
         tx.wake_at(next.max(now + 0.001));
     }
+    let mut phase_changed = false;
+    let mut submitted = false;
     if machine::tick_due(host.dictation(), now, heard.is_empty()) {
-        changed |= run(host, Event::Tick { now, heard_empty: heard.is_empty() }, Some(tx));
+        let (took, did_submit) = run(host, Event::Tick { now, heard_empty: heard.is_empty() }, Some(tx));
+        phase_changed |= took;
+        submitted |= did_submit;
     }
     for h in heard {
-        changed = true;
-        run(host, Event::Heard { attempt, heard: h, now }, Some(tx));
+        let (took, did_submit) = run(host, Event::Heard { attempt, heard: h, now }, Some(tx));
+        phase_changed |= took;
+        submitted |= did_submit;
     }
     if let Phase::Failed { until: Some(t), .. } = host.dictation().phase {
         tx.wake_at(t.max(now + 0.001));
     }
-    if changed {
+    if phase_changed && !submitted {
+        tx.animated();
         tx.follow_edge();
     }
-    changed
+    presence_changed || phase_changed
 }
 
 /// The words at the caret, replacing a selection, with a space from the text either side. A stale

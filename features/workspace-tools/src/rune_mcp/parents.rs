@@ -6,7 +6,7 @@
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use opencode_kit::model::SessionInfo;
 use opencode_kit::servers::ServerKey;
@@ -30,7 +30,7 @@ pub(super) type ParentsMap = HashMap<Arc<str>, (usize, Option<Box<str>>)>;
 #[derive(Clone)]
 pub(super) struct KnownParents {
     base: Arc<ParentsMap>,
-    overlay: Option<Arc<Vec<(Arc<str>, Option<Box<str>>)>>>,
+    overlay: Option<Arc<[(Arc<str>, Option<Box<str>>)]>>,
     /// False in the common append-only case (no session re-parented), letting `diff` skip scanning
     /// `overlay` for every unchanged `base` entry.
     has_base_override: bool,
@@ -173,12 +173,10 @@ pub(super) fn resolve(
             Diff::Unchanged => (prev, false),
             Diff::Overlay { has_base_override } => {
                 let overlay = (!pending.is_empty()).then(|| {
-                    Arc::new(
-                        pending
-                            .iter()
-                            .map(|&i| (sessions[i].id.clone_arc(), sessions[i].parent.clone()))
-                            .collect(),
-                    )
+                    pending
+                        .iter()
+                        .map(|&i| (sessions[i].id.clone_arc(), sessions[i].parent.clone()))
+                        .collect::<Arc<[_]>>()
                 });
                 (KnownParents { base: Arc::clone(&prev.base), overlay, has_base_override }, true)
             }
@@ -225,7 +223,7 @@ fn diff(cached: &KnownParents, sessions: &[SessionInfo], seen: &mut Vec<u64>, pe
     seen[..words].fill(0);
     pending.clear();
 
-    let prev_ov = cached.overlay.as_deref().map_or(&[][..], Vec::as_slice);
+    let prev_ov = cached.overlay.as_deref().unwrap_or(&[]);
     let mut seen_ov: u64 = 0;
     let mut seen_base = 0usize;
     let mut overlay_changed = false;
@@ -337,16 +335,21 @@ pub(super) fn resolve_root<'a>(sid: &'a str, parents: &HashMap<&'a str, Option<&
     cur
 }
 
-pub(super) fn fetch_chain(server: &opencode_kit::client::Server, sid: &str, cache: &mut HashMap<(String, String), Option<String>>) {
-    if cache.len() > 512 {
-        cache.clear();
-    }
+pub(super) fn fetch_chain(
+    server: &opencode_kit::client::Server,
+    sid: &str,
+    cache: &Mutex<super::router::ParentCache>,
+) {
+    let ep = server.endpoint_key();
     let mut cur = sid.to_owned();
     for _ in 0..8 {
-        let key = (server.base.clone(), cur.clone());
-        if let Some(cached) = cache.get(&key) {
+        let key = (ep.clone(), cur.clone());
+        if let Some(cached) = super::lock(cache).get(&key).cloned() {
             match cached {
-                Some(next) => { cur = next.clone(); continue; }
+                Some(next) => {
+                    cur = next;
+                    continue;
+                }
                 None => break,
             }
         }
@@ -355,7 +358,13 @@ pub(super) fn fetch_chain(server: &opencode_kit::client::Server, sid: &str, cach
         };
         let data = v.get("data").unwrap_or(&v);
         let parent = data["parentID"].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
-        cache.insert(key, parent.clone());
+        {
+            let mut guard = super::lock(cache);
+            if guard.len() > 512 {
+                guard.clear();
+            }
+            guard.insert(key, parent.clone());
+        }
         match parent {
             Some(next) if next != cur => cur = next,
             _ => break,

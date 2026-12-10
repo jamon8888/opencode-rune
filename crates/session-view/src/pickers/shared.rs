@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Deref;
 use std::sync::{Arc, OnceLock};
 
-use opencode_kit::model::{Model, ModelRef};
+use opencode_kit::model::{Model, ModelPromotion, ModelRef, ModelSpeed};
 use serde_json::Value;
 
 const META_HAS_LIMIT: u8 = 1 << 0;
@@ -22,14 +22,13 @@ pub(super) trait Shrinkable {
 #[derive(Clone, Default)]
 pub(super) struct ParsedProviders {
     pub(super) providers: HashMap<String, String>,
-    pub(super) provider_order: Vec<String>,
+    pub(super) provider_order: Box<[String]>,
     pub(super) provider_integrations: HashMap<String, String>,
 }
 
 impl Shrinkable for ParsedProviders {
     fn shrink(&mut self) {
         self.providers.shrink_to_fit();
-        self.provider_order.shrink_to_fit();
         self.provider_integrations.shrink_to_fit();
     }
 }
@@ -43,7 +42,7 @@ pub(super) struct ModelMeta {
 
 #[derive(Clone, Default)]
 pub(super) struct ParsedModels {
-    pub(super) models: Vec<Model>,
+    pub(super) models: Box<[Model]>,
     /// Parallel per-model context window / input cost / paid flags (same len as `models`).
     meta: Box<[ModelMeta]>,
     /// Indices into `models` sorted by `models[idx].key` ascending for zero-clone `O(log N)` lookup.
@@ -55,6 +54,14 @@ pub(super) struct ParsedModels {
     paid_len: usize,
     /// `content_id` of `Providers` whose names are currently baked into `models[*].group`.
     pub(super) providers_cid: u64,
+    /// Speed metadata (`experimental.speed`) by `provider:id`.
+    speeds: HashMap<Box<str>, ModelSpeed>,
+    /// Indices into `models` of speed-variant models grouped by their base `provider:base_id`.
+    speeds_by_base: HashMap<Box<str>, Box<[u32]>>,
+    /// Promotion metadata (`experimental.promotion`) by `provider:id`.
+    promotions: HashMap<Box<str>, ModelPromotion>,
+    /// Model family strings (`family`) by `provider:id`, used for maker icons.
+    families: HashMap<Box<str>, Arc<str>>,
 }
 
 fn cmp_key_parts(key: &str, provider: &str, id: &str) -> Ordering {
@@ -86,8 +93,8 @@ fn apply_meta_entry(entry: &mut ModelMeta, limit: Option<u64>, input_cost: Optio
 }
 
 impl ParsedModels {
-    pub(super) fn from_models(mut models: Vec<Model>, providers_cid: u64) -> Self {
-        models.shrink_to_fit();
+    pub(super) fn from_models(models: Vec<Model>, providers_cid: u64) -> Self {
+        let models = models.into_boxed_slice();
         let mut meta = vec![ModelMeta::default(); models.len()].into_boxed_slice();
         for (i, m) in models.iter().enumerate() {
             if m.paid {
@@ -103,6 +110,10 @@ impl ParsedModels {
             input_costs_len: 0,
             paid_len: 0,
             providers_cid,
+            speeds: HashMap::new(),
+            speeds_by_base: HashMap::new(),
+            promotions: HashMap::new(),
+            families: HashMap::new(),
         };
         out.rebuild_index(None);
         out
@@ -111,7 +122,78 @@ impl ParsedModels {
     pub(super) fn from_models_with_limits(models: Vec<Model>, raw_models: &Value, providers_cid: u64) -> Self {
         let mut out = Self::from_models(models, providers_cid);
         out.accumulate_limits(raw_models);
+        out.accumulate_extras(raw_models);
         out
+    }
+
+    /// Reads `experimental.speed`, `experimental.promotion`, and `family` from raw `/api/model`
+    /// or fixture JSON, then flags each speed-variant model whose base exists in `self.models`.
+    fn accumulate_extras(&mut self, models: &Value) {
+        let mut family_pool: HashMap<&str, Arc<str>> = HashMap::new();
+        for m in models.as_array().into_iter().flatten() {
+            let Some(id) = m["id"].as_str() else { continue };
+            let provider = m["providerID"].as_str().or(m["provider"].as_str()).unwrap_or("");
+            let sp = if m["experimental"]["speed"].is_object() { &m["experimental"]["speed"] } else { &m["speed"] };
+            if let (Some(base), Some(sid)) = (
+                sp["base"].as_str().filter(|s| !s.is_empty()),
+                sp["id"].as_str().filter(|s| !s.is_empty()),
+            ) {
+                let key: Box<str> = format!("{provider}:{id}").into_boxed_str();
+                self.speeds.insert(key, ModelSpeed {
+                    base: base.to_owned(),
+                    id: sid.to_owned(),
+                    faster: sp["faster"].as_bool().unwrap_or(false),
+                });
+            }
+            let pr = if m["experimental"]["promotion"].is_object() { &m["experimental"]["promotion"] } else { &m["promotion"] };
+            if let (Some(factor), Some(until)) = (pr["factor"].as_f64(), pr["until"].as_str().filter(|s| !s.is_empty())) {
+                let key: Box<str> = format!("{provider}:{id}").into_boxed_str();
+                self.promotions.insert(key, ModelPromotion { factor, until: until.to_owned() });
+            }
+            if let Some(fam) = m["family"].as_str().filter(|s| !s.is_empty()) {
+                let shared = family_pool.get(fam).cloned().unwrap_or_else(|| {
+                    let s: Arc<str> = Arc::from(fam);
+                    family_pool.insert(fam, Arc::clone(&s));
+                    s
+                });
+                let key: Box<str> = format!("{provider}:{id}").into_boxed_str();
+                self.families.insert(key, shared);
+            }
+        }
+        self.speeds.shrink_to_fit();
+        self.promotions.shrink_to_fit();
+        self.families.shrink_to_fit();
+        self.rebuild_speed_index();
+    }
+
+    fn rebuild_speed_index(&mut self) {
+        self.speeds_by_base.clear();
+        for m in self.models.iter_mut() {
+            m.is_speed = false;
+        }
+        if self.speeds.is_empty() {
+            return;
+        }
+        let mut hits: Vec<(usize, Box<str>)> = Vec::new();
+        for (idx, m) in self.models.iter().enumerate() {
+            let Some(sp) = self.speeds.get(m.key.as_ref()) else { continue };
+            if self
+                .by_key
+                .binary_search_by(|&i| cmp_key_parts(&self.models[i as usize].key, &m.provider, &sp.base))
+                .is_ok()
+            {
+                hits.push((idx, format!("{}:{}", m.provider, sp.base).into_boxed_str()));
+            }
+        }
+        let mut grouped: HashMap<Box<str>, Vec<u32>> = HashMap::new();
+        for (idx, base_key) in hits {
+            self.models[idx].is_speed = true;
+            if let Ok(u) = u32::try_from(idx) {
+                grouped.entry(base_key).or_default().push(u);
+            }
+        }
+        self.speeds_by_base = grouped.into_iter().map(|(k, v)| (k, v.into_boxed_slice())).collect();
+        self.speeds_by_base.shrink_to_fit();
     }
 
     pub(super) fn mutate_models(&mut self, f: impl FnOnce(&mut Vec<Model>)) {
@@ -121,15 +203,22 @@ impl ParsedModels {
                 prev_meta.entry(m.key.clone()).or_insert(meta);
             }
         }
-        f(&mut self.models);
-        self.models.shrink_to_fit();
+        let mut models = std::mem::take(&mut self.models).into_vec();
+        f(&mut models);
+        self.models = models.into_boxed_slice();
         self.providers_cid = 0;
         self.rebuild_index(Some(&prev_meta));
     }
 
     pub(super) fn rebuild_index(&mut self, prev_meta: Option<&HashMap<Box<str>, ModelMeta>>) {
         let mut by_key: Vec<u32> = (0..self.models.len()).filter_map(|i| u32::try_from(i).ok()).collect();
-        by_key.sort_by(|&a, &b| self.models[a as usize].key.as_ref().cmp(self.models[b as usize].key.as_ref()));
+        by_key.sort_unstable_by(|&a, &b| {
+            self.models[a as usize]
+                .key
+                .as_ref()
+                .cmp(self.models[b as usize].key.as_ref())
+                .then_with(|| a.cmp(&b))
+        });
         self.by_key = by_key.into_boxed_slice();
         if let Some(prev) = prev_meta {
             let mut next_meta = vec![ModelMeta::default(); self.models.len()].into_boxed_slice();
@@ -172,6 +261,7 @@ impl ParsedModels {
             self.meta = next_meta;
         }
         self.recount_meta();
+        self.rebuild_speed_index();
     }
 
     pub(super) fn accumulate_limits(&mut self, models: &Value) {
@@ -223,7 +313,7 @@ impl ParsedModels {
             let mut merged = Vec::with_capacity(self.extra_meta.len() + extra_updates.len());
             merged.extend(std::mem::take(&mut self.extra_meta).into_vec());
             merged.extend(extra_updates);
-            merged.sort_by(|(a, _), (b, _)| a.as_ref().cmp(b.as_ref()));
+            merged.sort_unstable_by(|(a, _), (b, _)| a.as_ref().cmp(b.as_ref()));
             self.extra_meta = merged.into_boxed_slice();
         }
         self.recount_meta();
@@ -269,7 +359,7 @@ impl ParsedModels {
     pub(super) fn heap_bytes(&self, seen_ptrs: &mut HashSet<usize>) -> usize {
         self.models
             .iter()
-            .fold(self.models.capacity().saturating_mul(std::mem::size_of::<Model>()), |a, x| {
+            .fold(self.models.len().saturating_mul(std::mem::size_of::<Model>()), |a, x| {
                 a.saturating_add(model_heap_bytes(x, seen_ptrs))
             })
             .saturating_add(self.meta.len().saturating_mul(std::mem::size_of::<ModelMeta>()))
@@ -280,21 +370,17 @@ impl ParsedModels {
 }
 
 impl Shrinkable for ParsedModels {
-    fn shrink(&mut self) {
-        self.models.shrink_to_fit();
-    }
+    fn shrink(&mut self) {}
 }
 
 #[derive(Clone, Default)]
 pub(super) struct ParsedAgents {
-    pub(super) agents: Vec<String>,
+    pub(super) agents: Box<[String]>,
     pub(super) agent_models: HashMap<String, ModelRef>,
-    pub(super) has_custom_agent: bool,
 }
 
 impl Shrinkable for ParsedAgents {
     fn shrink(&mut self) {
-        self.agents.shrink_to_fit();
         self.agent_models.shrink_to_fit();
     }
 }
@@ -333,6 +419,55 @@ impl<'a> IntoIterator for &'a SharedModels {
     type IntoIter = std::slice::Iter<'a, Model>;
     #[inline]
     fn into_iter(self) -> Self::IntoIter { self.0.models.iter() }
+}
+
+impl SharedModels {
+    /// Looks up a model by `provider:id` key in O(log N) time.
+    #[inline]
+    pub fn find_key(&self, key: &str) -> Option<&Model> {
+        self.0
+            .by_key
+            .binary_search_by(|&idx| self.0.models[idx as usize].key.as_ref().cmp(key))
+            .ok()
+            .map(|pos| &self.0.models[self.0.by_key[pos] as usize])
+    }
+
+    /// Looks up a model by `(provider, id)` in O(log N) time without allocating.
+    #[inline]
+    pub fn find_ref(&self, provider: &str, id: &str) -> Option<&Model> {
+        self.0
+            .by_key
+            .binary_search_by(|&idx| cmp_key_parts(&self.0.models[idx as usize].key, provider, id))
+            .ok()
+            .map(|pos| &self.0.models[self.0.by_key[pos] as usize])
+    }
+
+    /// Speed metadata (`experimental.speed`) for `key`, if any.
+    #[inline]
+    pub fn speed(&self, key: &str) -> Option<&ModelSpeed> {
+        self.0.speeds.get(key)
+    }
+
+    /// Speed-variant models registered under standard model `base_key` (`provider:base_id`).
+    pub fn speeds_for_base(&self, base_key: &str) -> Vec<&Model> {
+        self.0
+            .speeds_by_base
+            .get(base_key)
+            .map(|list| list.iter().filter_map(|&i| self.0.models.get(i as usize)).collect())
+            .unwrap_or_default()
+    }
+
+    /// Temporary promotion (`experimental.promotion`) for `key`, if any.
+    #[inline]
+    pub fn promotion(&self, key: &str) -> Option<&ModelPromotion> {
+        self.0.promotions.get(key)
+    }
+
+    /// Model family string for `key`, if known.
+    #[inline]
+    pub fn family(&self, key: &str) -> Option<&str> {
+        self.0.families.get(key).map(AsRef::as_ref)
+    }
 }
 
 /// Zero-map view of per-model context limits backed by the shared [`SharedModels`] `Arc`.
@@ -501,7 +636,7 @@ pub(super) fn model_ref_bytes(r: &ModelRef) -> usize {
 
 pub(super) fn providers_bytes(p: &ParsedProviders) -> usize {
     str_map_bytes(&p.providers)
-        .saturating_add(p.provider_order.capacity().saturating_mul(std::mem::size_of::<String>()))
+        .saturating_add(p.provider_order.len().saturating_mul(std::mem::size_of::<String>()))
         .saturating_add(p.provider_order.iter().fold(0usize, |a, s| a.saturating_add(s.capacity())))
         .saturating_add(str_map_bytes(&p.provider_integrations))
 }
@@ -509,7 +644,7 @@ pub(super) fn providers_bytes(p: &ParsedProviders) -> usize {
 pub(super) fn agents_bytes(ag: &ParsedAgents) -> usize {
     ag.agents
         .iter()
-        .fold(ag.agents.capacity().saturating_mul(std::mem::size_of::<String>()), |a, s| a.saturating_add(s.capacity()))
+        .fold(ag.agents.len().saturating_mul(std::mem::size_of::<String>()), |a, s| a.saturating_add(s.capacity()))
         .saturating_add(ag.agent_models.capacity().saturating_mul(std::mem::size_of::<(String, ModelRef)>()))
         .saturating_add(ag.agent_models.iter().fold(0usize, |a, (k, r)| a.saturating_add(k.capacity()).saturating_add(model_ref_bytes(r))))
 }
