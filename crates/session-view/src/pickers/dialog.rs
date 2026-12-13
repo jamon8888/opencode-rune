@@ -118,7 +118,7 @@ fn list<S: PickerHost>(s: &S, p: &Pal) -> El {
     let pk = s.pickers();
     let items = s.picker_items();
     let active = s.picker_active();
-    let selected = s.picker_current(Kind::Model);
+    let selected = s.pickers().standard_key(&s.picker_current(Kind::Model));
     let mut list = pop::List::new("picker-options", LIST).stuck_headers(p);
     let ws_header = s.picker_workspace_header();
     let mut group = "";
@@ -145,6 +145,7 @@ fn list<S: PickerHost>(s: &S, p: &Pal) -> El {
             .child(text(opencode_i18n::t!("dialog.model.empty")).font(UI).color(p.muted)), EMPTY_H);
     }
     list.slide(s.knobs(), p, &pk.search.text);
+    list.on_scroll_offset(hover::watch_scroll(s));
     hover::scroll::<S>(list.build("picker-scroll", f32::MAX).shrink().min_h(0.0))
 }
 

@@ -227,6 +227,9 @@ impl PluginHostFeature {
                 insert(sid);
             }
         }
+        for ((_, sid), _) in plugins.pill_answers.borrow().iter() {
+            insert(sid);
+        }
         for p in &plugins.list {
             for key in p.half.resources.borrow().keys() {
                 if let Some(sid) = resource_key_session(key) {
@@ -263,26 +266,20 @@ impl PluginHostFeature {
         Self::prune_caches_with_mode(s, keep, mode)
     }
 
-    /// Quiet 5-minute maintenance trim for `plugins.shared.images`: explicitly pins every
-    /// `Dep::Image` owned by currently visible surfaces (open aux windows, dialogs, popovers,
-    /// flyouts, pill menus, non-empty/non-failed window-edge/sidebar/home/draft slots, active
-    /// session panels/viewers/code/header/footer surfaces, and the currently active Settings page)
-    /// without falsely pinning hidden Settings pages or background sessions, then dehydrates
-    /// unpinned decoded pixels down to `16 MiB` (source-keyed) and `2 MiB`/plugin (idle VM-scoped)
-    /// while keeping every live `ImageId` handle intact for transparent on-demand re-decode.
-    pub(crate) fn trim_images_maintenance(s: &mut App) -> bool {
-        let plugins = rune::Tracked::untracked(&s.plugins);
-        let mut images = plugins.shared.images.borrow_mut();
-        if images.frame_gen() == 0 {
-            return false;
-        }
+    /// Explicitly pins every `Dep::Image` owned by currently visible plugin surfaces without
+    /// falsely pinning hidden Settings pages or background sessions.
+    fn pin_visible_images(
+        s: &App,
+        plugins: &crate::plugin_host::PluginHost,
+        images: &mut opencode_plugin_runtime::images::Images,
+    ) {
         let settings_open = s.settings_open();
         let active_page = settings_open
             .then(|| &s.kernel.slots.untracked(&crate::settings::SETTINGS_PAGES).page);
         let popup_open = s.popup.is_open();
         let route = rune::Tracked::untracked(&s.route);
-        let on_home = matches!(&*route, crate::Route::Home);
-        let on_draft = matches!(&*route, crate::Route::Draft(_));
+        let on_home = matches!(route, crate::Route::Home);
+        let on_draft = matches!(route, crate::Route::Draft(_));
         let active_sid = s.active_session_id();
         let shown_sid = active_sid.and_then(|id| s.displayed_session(id));
         let panel_sid = active_sid.map(|id| s.panel_root(id));
@@ -390,6 +387,36 @@ impl PluginHostFeature {
                 }
             }
         }
+    }
+
+    /// Active 30-second unpinned source-image trim (`App::on_active_trim`): skips visibility scans
+    /// completely when decoded source-keyed plugin images are within `MAX_REST_SOURCE_PIXELS`
+    /// (`16 MiB`); otherwise pins visible surfaces and dehydrates excess unpinned encoded sources
+    /// down to `16 MiB` while leaving live surfaces, raw RGBA, and VM captures untouched.
+    pub(crate) fn trim_source_images_active(s: &mut App) -> bool {
+        let plugins = rune::Tracked::untracked(&s.plugins);
+        let mut images = plugins.shared.images.borrow_mut();
+        if !images.has_excess_source_pixels(opencode_plugin_runtime::images::MAX_REST_SOURCE_PIXELS) {
+            return false;
+        }
+        Self::pin_visible_images(s, plugins, &mut images);
+        images.trim_active_sources()
+    }
+
+    /// Quiet 5-minute maintenance trim for `plugins.shared.images`: pins every `Dep::Image`
+    /// owned by currently visible surfaces (open aux windows, dialogs, popovers, flyouts, pill
+    /// menus, non-empty/non-failed window-edge/sidebar/home/draft slots, active session
+    /// panels/viewers/code/header/footer surfaces, and the currently active Settings page)
+    /// without falsely pinning hidden Settings pages or background sessions, then dehydrates
+    /// unpinned decoded pixels down to `16 MiB` (source-keyed) and `2 MiB`/plugin (idle VM-scoped)
+    /// while keeping every live `ImageId` handle intact for transparent on-demand re-decode.
+    pub(crate) fn trim_images_maintenance(s: &mut App) -> bool {
+        let plugins = rune::Tracked::untracked(&s.plugins);
+        let mut images = plugins.shared.images.borrow_mut();
+        if images.frame_gen() == 0 {
+            return false;
+        }
+        Self::pin_visible_images(s, plugins, &mut images);
         images.trim_maintenance()
     }
 
@@ -414,18 +441,22 @@ impl PluginHostFeature {
         if full_rest {
             plugins.shared.images.borrow_mut().rest();
         }
-        let mut pruned = false;
+        let clear_code_node =
+            full_rest && !s.any_other_live_window() && rune::Tracked::untracked(&s.tabs).is_empty();
+        let mut pruned = ui::code_node::trim_cache(clear_code_node);
         {
             let mut last_usage = plugins.last_usage.borrow_mut();
             let before = last_usage.len();
             last_usage.retain(|id, _| keep(id));
             pruned |= last_usage.len() != before;
+            shrink_map_slack(&mut last_usage);
         }
         {
             let mut panel_listed = plugins.panel_listed.borrow_mut();
             let before = panel_listed.len();
             panel_listed.retain(|key, _| key.session().is_empty() || keep(key.session()));
             pruned |= panel_listed.len() != before;
+            shrink_map_slack(&mut panel_listed);
         }
         {
             let mut panel_answers = plugins.panel_answers.borrow_mut();
@@ -437,6 +468,17 @@ impl PluginHostFeature {
                 }
                 pruned |= panel_answers.len() != before;
             }
+            shrink_map_slack(&mut panel_answers);
+        }
+        {
+            let mut pill_answers = plugins.pill_answers.borrow_mut();
+            let before = pill_answers.len();
+            pill_answers.retain(|((_, sid), _)| sid.is_empty() || keep(sid));
+            if pill_answers.len() != before {
+                pruned = true;
+                crate::plugin_host::services::timeline::invalidate_reader_cache();
+            }
+            shrink_vec_slack(&mut pill_answers);
         }
         {
             let mut command_answers = plugins.command_answers.borrow_mut();
@@ -459,12 +501,14 @@ impl PluginHostFeature {
                 }
                 pruned |= command_answers.len() != before;
             }
+            shrink_map_slack(&mut command_answers);
         }
         for p in plugins.list.iter() {
             let mut resources = p.half.resources.borrow_mut();
             let res_before = resources.len();
             resources.retain(|key, _| resource_key_session(key).is_none_or(keep));
             pruned |= resources.len() != res_before;
+            shrink_map_slack(&mut resources);
             drop(resources);
             let contribs = p.half.contribs.borrow();
             let keep_surface = |key: &str| surface_key_session(key, &contribs).is_none_or(keep);
@@ -483,6 +527,7 @@ impl PluginHostFeature {
                 pruned = true;
                 crate::plugin_host::services::timeline::invalidate_reader_cache();
             }
+            shrink_map_slack(&mut reads);
             drop(reads);
             let mut failed = p.half.failed.borrow_mut();
             let failed_before = failed.len();
@@ -491,6 +536,7 @@ impl PluginHostFeature {
                 failed.retain(|key| !key.starts_with("slot:session.message."));
             }
             pruned |= failed.len() != failed_before;
+            shrink_set_slack(&mut failed);
             drop(failed);
             let mut empty = p.half.empty.borrow_mut();
             let before = empty.len();
@@ -502,8 +548,39 @@ impl PluginHostFeature {
                 pruned = true;
                 p.half.epoch.set(p.half.epoch.get().wrapping_add(1));
             }
+            shrink_set_slack(&mut empty);
         }
         pruned
+    }
+}
+
+fn shrink_map_slack<K: Eq + std::hash::Hash, V>(map: &mut std::collections::HashMap<K, V>) {
+    if map.is_empty() {
+        if map.capacity() > 0 {
+            map.shrink_to_fit();
+        }
+    } else if map.capacity() > map.len().saturating_mul(2).max(16) {
+        map.shrink_to(map.len().max(16));
+    }
+}
+
+fn shrink_set_slack<T: Eq + std::hash::Hash>(set: &mut std::collections::HashSet<T>) {
+    if set.is_empty() {
+        if set.capacity() > 0 {
+            set.shrink_to_fit();
+        }
+    } else if set.capacity() > set.len().saturating_mul(2).max(16) {
+        set.shrink_to(set.len().max(16));
+    }
+}
+
+fn shrink_vec_slack<T>(vec: &mut Vec<T>) {
+    if vec.is_empty() {
+        if vec.capacity() > 0 {
+            vec.shrink_to_fit();
+        }
+    } else if vec.capacity() > vec.len().saturating_mul(2).max(16) {
+        vec.shrink_to(vec.len().max(16));
     }
 }
 
@@ -538,6 +615,7 @@ impl opencode_kernel::Feature<App> for PluginHostFeature {
             .after("panels.poll");
         builder.register_slot(&services::app_meta::WINDOW_VISIBILITY);
         builder.register_slot(&runtime::lifecycle::WINDOW_DISPOSE);
+        builder.register_slot(&runtime::lifecycle::BADGE_SCOPE_STAMP);
         builder.register_slot(&memory::GC_CURSOR);
         builder.register_slot(&services::timeline::TIMELINE_NAV);
         builder.register_slot(&services::composer_state::COMPOSER_GHOST);

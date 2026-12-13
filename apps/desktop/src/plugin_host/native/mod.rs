@@ -6,7 +6,10 @@
 //!
 //! A render reads `&App`. A node whose props ask for another state than the engine holds (a
 //! diff's layout, the file it previews) hands the change to the next frame (`App::later`).
+//! [`app_control`] is the one module here that isn't a view: the host's own MCP tools (the
+//! ⌥⇧⌘K knobs and Settings), which need no plugin.
 
+pub mod app_control;
 pub mod browser;
 pub mod custom_diff;
 pub mod diff;
@@ -48,7 +51,10 @@ pub fn nodes() -> Vec<HostNode> {
 
 /// IME for the native view that has the keyboard: the terminal's, else the page's.
 pub fn on_ime(app: &mut App, ime: &rune::Ime) -> bool {
-    terminal::ime(app, ime) || embeds::on_ime(app, ime) || browser::ime(app, ime)
+    terminal::ime(app, ime)
+        || embeds::on_ime(app, ime)
+        || crate::surfaces::files::pdf::on_ime(app, ime)
+        || browser::ime(app, ime)
 }
 
 /// Keys for the native views on screen: the terminal that has the keyboard, the panel sidebar's

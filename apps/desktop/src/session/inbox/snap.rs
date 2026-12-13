@@ -7,29 +7,18 @@ use std::hash::{Hash, Hasher};
 use opencode_kit::model::{Project, SessionInfo};
 use opencode_kit::servers::ServerKey;
 use rune::Tracked;
+use rustc_hash::FxHashMap;
 
 use super::model::{Row, is_worktree};
 use crate::App;
 use crate::layout_state::TabLayout;
-
-type CellVer = (u64, u64);
+use crate::servers::runtime::{CellVer, CoreServerStamp, cell};
 
 /// Exact version stamp of every input read by [`snap`] for one checked-out server.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct SnapStamp {
-    sessions: CellVer,
+    core: CoreServerStamp,
     recent_page: CellVer,
-    projects: CellVer,
-    running: CellVer,
-    requests: CellVer,
-    pending: CellVer,
-    inboxes: CellVer,
-    settings: CellVer,
-    new_worktree: CellVer,
-    permission_sent: CellVer,
-    menus: CellVer,
-    project_sandboxes_ver: u64,
-    unread_gen: u64,
     branches: (u64, u64),
     asked_hash: u64,
     archived_hash: u64,
@@ -39,17 +28,17 @@ pub(super) struct SnapStamp {
 /// Per-pass memoized project lookup by `(session.project, session.directory)` so multi-hundred-row
 /// Inbox scans avoid repeated O(|projects|) `project_for_session` walks.
 pub(super) struct ProjectResolver<'a> {
-    by_id: HashMap<&'a str, &'a Project>,
-    by_key: HashMap<(&'a str, &'a str), Option<&'a Project>>,
+    by_id: FxHashMap<&'a str, &'a Project>,
+    by_key: FxHashMap<(&'a str, &'a str), Option<&'a Project>>,
 }
 
 impl<'a> ProjectResolver<'a> {
     pub(super) fn new(s: &'a App) -> Self {
-        let mut by_id = HashMap::with_capacity(s.projects.len());
+        let mut by_id = FxHashMap::with_capacity_and_hasher(s.projects.len(), Default::default());
         for p in &*s.projects {
             by_id.entry(p.id.as_str()).or_insert(p);
         }
-        Self { by_id, by_key: HashMap::new() }
+        Self { by_id, by_key: FxHashMap::default() }
     }
 
     pub(super) fn resolve(&mut self, s: &'a App, info: &'a SessionInfo) -> Option<&'a Project> {
@@ -79,14 +68,6 @@ fn same_face(a: &Row, b: &Row) -> bool {
         && a.branch == b.branch
         && a.project.as_ref().map(|p| p.id.as_str()) == b.project.as_ref().map(|p| p.id.as_str())
         && a.worktree == b.worktree
-}
-
-fn cell<T>(t: &Tracked<T>) -> CellVer {
-    (Tracked::id(t), Tracked::version(t))
-}
-
-fn slot<T: 'static>(s: &App, id: &'static opencode_kernel::Slot<T>) -> CellVer {
-    (s.kernel.slots.cell_id(id), s.kernel.slots.version(id))
 }
 
 fn hash_asked(asked: &HashMap<String, i64>) -> u64 {
@@ -121,19 +102,8 @@ fn snap_stamp(s: &App, key: &ServerKey) -> SnapStamp {
     let inbox = s.sidebar_inbox.state_untracked();
     let archived: &[SessionInfo] = inbox.archives.get(key).map_or(&[], |a| a.list.as_slice());
     SnapStamp {
-        sessions: cell(&s.sessions),
+        core: CoreServerStamp::capture(s),
         recent_page: cell(&s.recent_page),
-        projects: cell(&s.projects),
-        running: cell(&s.running),
-        requests: cell(&s.requests),
-        pending: cell(&s.pending),
-        inboxes: cell(&s.inboxes),
-        settings: cell(&s.settings),
-        new_worktree: slot(s, &crate::new_worktree::NEW_WORKTREE),
-        permission_sent: slot(s, &crate::permission::PERMISSION_SENT),
-        menus: slot(s, &crate::session_menu::MENUS),
-        project_sandboxes_ver: opencode_kit::model::project_sandboxes_version(),
-        unread_gen: crate::session_menu::unread::current_generation(),
         branches: Tracked::untracked(&s.sidebar_inbox.branches).version(),
         asked_hash: hash_asked(&inbox.asked),
         archived_hash: hash_archived(archived),
@@ -191,7 +161,7 @@ pub fn snap(s: &mut App) {
     if pushed || inbox.servers_order_ver != Some(stamp.servers_ver) {
         let order: Vec<ServerKey> = crate::servers::runtime::listed().into_iter().map(|l| l.key).collect();
         inbox.servers.retain(|(k, _)| order.contains(k));
-        inbox.servers.sort_by_key(|(k, _)| order.iter().position(|o| o == k));
+        inbox.servers.sort_unstable_by_key(|(k, _)| order.iter().position(|o| o == k));
         inbox.snap_stamps.retain(|k, _| order.contains(k));
         inbox.servers_order_ver = Some(stamp.servers_ver);
     }

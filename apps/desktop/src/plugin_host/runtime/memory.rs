@@ -1,6 +1,7 @@
 //! The app process's memory for `Diagnostics:Memory`: what the OS counts and what the app's
 //! counting allocator holds.
 
+use rustc_hash::FxHashMap;
 use serde_json::{Value, json};
 
 /// The report as JSON: `footprint`, `footprintPeak`, `resident` and `heap`.
@@ -203,7 +204,7 @@ pub(crate) enum GcCursor {
 #[derive(Clone, Default, PartialEq, Eq)]
 pub(crate) struct GcSlot {
     cursor: GcCursor,
-    vms: std::collections::HashMap<u64, VmGcState>,
+    vms: FxHashMap<u64, VmGcState>,
 }
 
 /// Explicit UI-thread-shared cursor over process-wide plugin app halves so multiple open windows
@@ -250,7 +251,7 @@ struct AppHalfEntry {
 #[derive(Default)]
 struct AppHalfGcState {
     cursor: AppHalfCursor,
-    vms: std::collections::HashMap<u64, AppHalfEntry>,
+    vms: FxHashMap<u64, AppHalfEntry>,
 }
 
 thread_local! {
@@ -355,7 +356,7 @@ fn execute_vm_action(
 fn turn_window_half(
     plugins: &crate::plugin_host::PluginHost,
     idx: usize,
-    vms: &mut std::collections::HashMap<u64, VmGcState>,
+    vms: &mut FxHashMap<u64, VmGcState>,
     visited: &mut Vec<u64>,
 ) -> (bool, bool, bool) {
     let Some((script, half, vm_id)) = plugins
@@ -370,9 +371,9 @@ fn turn_window_half(
         return (false, false, true);
     }
     visited.push(vm_id);
-    let prev = vms.get(&vm_id).copied().unwrap_or_default();
-    let (ran, full, next) = execute_vm_action(script, half, prev, true);
-    vms.insert(vm_id, next);
+    let slot = vms.entry(vm_id).or_default();
+    let (ran, full, next) = execute_vm_action(script, half, *slot, true);
+    *slot = next;
     (ran, full, false)
 }
 
@@ -519,9 +520,9 @@ pub fn collect_garbage_active(app: &mut crate::App, input_waiting: bool) -> bool
         if visited.contains(&vm_id) {
             continue;
         }
-        let prev = next_slot.vms.get(&vm_id).copied().unwrap_or_default();
-        let (ran, _, next) = execute_vm_action(script, &p.half, prev, false);
-        next_slot.vms.insert(vm_id, next);
+        let slot = next_slot.vms.entry(vm_id).or_default();
+        let (ran, _, next) = execute_vm_action(script, &p.half, *slot, false);
+        *slot = next;
         ran_any |= ran;
     }
     if started.elapsed() < FULL_COLLECT_BUDGET {
@@ -567,7 +568,7 @@ pub fn reset_gc_cursor(app: &mut crate::App) {
     if next_slot != prev_slot {
         *app.kernel.slots.get_or_default(&GC_CURSOR) = next_slot;
     }
-    let mut app_vms = std::collections::HashMap::new();
+    let mut app_vms = FxHashMap::default();
     let _ = super::app_half::each(|a| {
         if !a.script.is_entered()
             && let Some(vm_id) = a.script.vm_id()
@@ -641,7 +642,7 @@ fn mimalloc_pages() -> String {
             e[0] += 1;
             e[1] += area.committed;
             e[2] += area.used * area.block_size;
-            e[3] += os_committed(area.blocks as usize, area.reserved);
+            e[3] += os_committed(area.blocks.addr(), area.reserved);
         }
         true
     }
@@ -663,6 +664,9 @@ fn mimalloc_pages() -> String {
         fn mi_stats_print_out(out: unsafe extern "C" fn(*const std::ffi::c_char, *mut std::ffi::c_void), arg: *mut std::ffi::c_void);
     }
     unsafe extern "C" fn line(msg: *const std::ffi::c_char, arg: *mut std::ffi::c_void) {
+        if msg.is_null() || arg.is_null() {
+            return;
+        }
         // SAFETY: mimalloc passes a NUL-terminated message, and `arg` is the string below.
         let (msg, out) = unsafe { (std::ffi::CStr::from_ptr(msg), &mut *arg.cast::<String>()) };
         for l in msg.to_string_lossy().lines() { out.push_str("stats "); out.push_str(l); out.push('\n'); }
@@ -686,21 +690,36 @@ fn os_committed(_start: usize, _len: usize) -> usize {
 #[cfg(all(feature = "alloc-sites", not(target_arch = "wasm32"), not(any(target_os = "windows", target_os = "macos"))))]
 #[allow(unsafe_code)]
 fn arena_slices() -> String {
+    static MI_OUT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     unsafe extern "C" {
         fn mi_register_output(out: Option<unsafe extern "C" fn(*const std::ffi::c_char, *mut std::ffi::c_void)>, arg: *mut std::ffi::c_void);
         fn mi_arenas_print();
     }
+    struct MiOutputReset;
+    impl Drop for MiOutputReset {
+        fn drop(&mut self) {
+            // SAFETY: clears the process-global mimalloc output hook before stack-local `raw` drops.
+            unsafe { mi_register_output(None, std::ptr::null_mut()) };
+        }
+    }
     unsafe extern "C" fn take(msg: *const std::ffi::c_char, arg: *mut std::ffi::c_void) {
-        // SAFETY: mimalloc passes a NUL-terminated message, and `arg` is the string below.
+        if msg.is_null() || arg.is_null() {
+            return;
+        }
+        // SAFETY: mimalloc passes a NUL-terminated message, and `arg` is `raw` below while `_reset` lives.
         let (msg, out) = unsafe { (std::ffi::CStr::from_ptr(msg), &mut *arg.cast::<String>()) };
         out.push_str(&msg.to_string_lossy());
     }
     let mut raw = String::new();
-    // SAFETY: plain calls into the linked mimalloc; the output goes to `raw` until it's put back.
-    unsafe {
-        mi_register_output(Some(take), (&raw mut raw).cast());
-        mi_arenas_print();
-        mi_register_output(None, std::ptr::null_mut());
+    {
+        let _serial = MI_OUT_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _reset = MiOutputReset;
+        // SAFETY: serialized by `MI_OUT_LOCK`; `_reset` clears the process-global output hook on
+        // normal exit or unwind before `_serial` unlocks or stack-local `raw` drops.
+        unsafe {
+            mi_register_output(Some(take), (&raw mut raw).cast());
+            mi_arenas_print();
+        }
     }
     // Drop the colour escapes (ESC [ ... m).
     let mut plain = String::with_capacity(raw.len());

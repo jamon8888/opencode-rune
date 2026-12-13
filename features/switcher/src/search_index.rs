@@ -205,7 +205,7 @@ impl Built {
         {
             let mut hits = self.query(&Scope::Palette { archived: false }, q, limit);
             hits.extend(self.query(&Scope::Palette { archived: true }, q, limit));
-            hits.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+            hits.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)).then_with(|| a.2.cmp(&b.2)));
             return hits;
         }
         if let (Scope::Palette { archived: false } | Scope::CommandTitles, Some(first), [b]) = (scope, &self.first, q.trim().as_bytes())
@@ -395,6 +395,21 @@ impl SessionSearch {
         (self.generation.get(), self.landed.get())
     }
 
+    /// True when no search index is built, settling, or building.
+    pub fn is_empty(&self) -> bool {
+        matches!(*self.state.borrow(), State::Empty)
+    }
+
+    /// True when a background build is in flight or settling, or a built index has reached
+    /// [`IDLE_POLL`] and needs a poll pass to retire it.
+    pub fn has_pending_work(&self) -> bool {
+        match &*self.state.borrow() {
+            State::Empty => false,
+            State::Building { .. } | State::Settling { .. } => true,
+            State::Ready { used, .. } => Instant::now().duration_since(*used) >= IDLE_POLL,
+        }
+    }
+
     /// Non-blocking export-time estimate of heap bytes held by the built index and cached answers.
     pub fn estimated_bytes(&self) -> usize {
         let built = self.state.try_borrow().ok().and_then(|s| s.built().map(Built::estimated_bytes)).unwrap_or(0);
@@ -469,7 +484,7 @@ fn recent_sessions(host: &dyn SwitcherHost, archived: bool, limit: usize) -> Vec
         rows.select_nth_unstable_by_key(limit, |r| std::cmp::Reverse(r.0));
         rows.truncate(limit);
     }
-    rows.sort_by_key(|r| std::cmp::Reverse(r.0));
+    rows.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
     rows.into_iter().map(|(active, id)| (0, active, id.into())).collect()
 }
 

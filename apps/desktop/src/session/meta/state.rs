@@ -139,7 +139,7 @@ pub fn known(s: &mut App, id: &str, tx: &mut Tx) -> bool {
 /// A session still in `queue.starts` has not been created on the server yet, so a 404 does not
 /// mark its tab missing.
 pub fn missing(s: &mut App, id: &str, tx: &mut Tx) -> bool {
-    if s.queue.starts.has(id) {
+    if rune::Tracked::untracked(&s.queue.starts).has_rollback(id) {
         return false;
     }
     let server = server(s);
@@ -202,7 +202,7 @@ pub fn view(s: &App, id: &str) -> View {
         Some(Cover::Incompatible) => return View::Incompatible,
         None => {}
     }
-    let known = s.session(id).is_some();
+    let known = s.session_untracked(id).is_some();
     match resolution {
         Some(Resolution::Ready) => View::Session,
         _ if known && !offline(s) => View::Session,

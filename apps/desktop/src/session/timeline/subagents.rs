@@ -48,7 +48,7 @@ fn poll_stamp(s: &App) -> PollStamp {
         shells: slots.version(&SHELLS),
         route: Tracked::version(&s.route),
         running: (Tracked::id(&s.running), Tracked::version(&s.running)),
-        sessions: (Tracked::id(&s.sessions), Tracked::version(&s.sessions)),
+        sessions: crate::session_cost::sessions_structural_version(s),
         transcripts: (Tracked::id(&s.transcripts), Tracked::version(&s.transcripts)),
         expanded: Tracked::version(&s.timeline_fx.expanded),
         settings: Tracked::version(&s.settings),
@@ -83,16 +83,16 @@ impl SubagentsHost for App {
         Some(rune::Tracked::version(&self.running))
     }
 
-    fn session_infos_version(&self) -> Option<u64> {
-        Some(rune::Tracked::version(&self.sessions))
+    fn session_infos_version(&self) -> Option<(u64, u64)> {
+        Some(crate::session_cost::sessions_structural_version(self))
     }
 
     fn session_info(&self, id: &str) -> Option<&SessionInfo> {
-        self.session(id)
+        self.session_untracked(id)
     }
 
     fn sessions(&self) -> &[SessionInfo] {
-        &self.sessions
+        rune::Tracked::untracked(&self.sessions)
     }
 
     fn transcript(&self, id: &str) -> Option<&Transcript> {
@@ -132,7 +132,7 @@ impl SubagentsHost for App {
     }
 
     fn subagent_model(&self, id: &str) -> Option<SubagentModel> {
-        let info = self.session(id)?;
+        let info = self.session_untracked(id)?;
         let m = if let Some(m) = info.model.as_deref().filter(|m| !m.id.is_empty()) {
             m.clone()
         } else {
@@ -362,8 +362,9 @@ impl Feature<App> for SubagentsFeature {
         );
         builder.schedule(crate::tick::stage::DERIVE_TIMELINE, "subagents.shells", |s, now, tx| {
             let stamp = poll_stamp(s);
+            let prev = s.kernel.slots.untracked(&POLL_STAMP).0.get();
             let sh = s.kernel.slots.untracked(&SHELLS);
-            let quiet = s.kernel.slots.untracked(&POLL_STAMP).0.get() == Some(stamp)
+            let quiet = prev == Some(stamp)
                 && sh.timers_quiet(*s.now_ms, now)
                 && !(sh.is_open() && sh.has_running_work());
             if quiet {
@@ -374,7 +375,9 @@ impl Feature<App> for SubagentsFeature {
                 crate::Route::Session { id, .. } => Some(id.as_str()),
                 _ => None,
             };
+            let same_route = prev.is_some_and(|p| p.route == stamp.route && p.source == stamp.source);
             if shells::sync_capsule(s, active)
+                && same_route
                 && !matches!(s.kernel.slots.untracked(&crate::events::TAIL_CHANGE), crate::events::TailChange::Page)
                 && session_view::TimelineHost::smooth_timeline(s)
             {

@@ -8,7 +8,6 @@
 //! to, so a run finishing while it stays open is reported too.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::time::Duration;
 
 use opencode_kernel::Slot;
@@ -17,6 +16,7 @@ use opencode_kit::model::SessionInfo;
 use opencode_kit::servers::ServerKey;
 use opencode_kit::wire_error::{WireError, WireKind};
 use rune::Tx;
+use rustc_hash::FxHashMap;
 
 use crate::{App, Route, Source};
 
@@ -161,7 +161,7 @@ impl Report {
 thread_local! {
     /// Per server and root session, shared by every window (they all run on the UI thread), so a
     /// failed report retries whichever window is looking.
-    static REPORTS: RefCell<HashMap<(ServerKey, String), Report>> = RefCell::new(HashMap::new());
+    static REPORTS: RefCell<FxHashMap<(ServerKey, String), Report>> = RefCell::new(FxHashMap::default());
 }
 
 fn dispatch(s: &mut App, root: &str, event: Event) {
@@ -195,9 +195,13 @@ fn send(s: &App, root: &str, idle: i64, attempt: u32) -> bool {
 pub fn mark(s: &mut App, id: &str) {
     let root = s.root_of(id).to_owned();
     let Some(idle) = s.session(&root).filter(|i| i.unread()).and_then(|i| i.idle.get()) else { return };
+    let cell_id = rune::Tracked::id(&s.sessions);
+    let before = rune::Tracked::version(&s.sessions);
     for info in s.sessions.iter_mut().filter(|i| i.id == root) {
         info.viewed = opencode_kit::model::OptTimestamp::some(idle);
     }
+    let after = rune::Tracked::version(&s.sessions);
+    crate::session_cost::record_non_cost_lineage_bump(s, cell_id, before, after);
     crate::windows::peer::touch(s);
     if matches!(*s.source, Source::Live { .. }) && s.fixture_run.stage.is_none() {
         dispatch(s, &root, Event::View { idle });

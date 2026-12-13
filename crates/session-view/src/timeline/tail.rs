@@ -144,16 +144,32 @@ struct ThoughtToggle {
     label: String,
 }
 
-fn wrap_tail(lane: El, thought_body: Option<El>, extra: Vec<El>) -> El {
+fn wrap_tail(lane: El, thought_body: Option<El>, turn_media: Option<El>, extra: Vec<El>) -> El {
     // Keep `lane` under a stable `col` parent and key so opening or closing the live thinking
     // body never remounts `Drum` or resets the status shimmer phase. The `-3.0` overlap lives
     // inside `reasoning_body`'s `body_slot` so a closing `h(0.0)` slot takes exact `0.0` height
     // rather than shortening `TurnTail` by 3 pt until `shut_secs` unmounts it.
     col()
         .w_full()
+        .children(turn_media)
         .child(lane.key("lane"))
         .children(thought_body.map(|body| col().key("thought-body").w_full().child(body)))
         .children((!extra.is_empty()).then(|| col().key("plugin-message-footer").w_full().mt(4.0).gap(4.0).children(extra)))
+}
+
+fn render_turn_media<S: TimelineHost>(s: &S, p: &Pal, t: &Transcript, reply: usize) -> Option<El> {
+    if !s.transcript_media() {
+        return None;
+    }
+    let cfg = crate::media::Config::read(true, s.knobs());
+    if !cfg.turn {
+        return None;
+    }
+    let range = crate::media::turn::turn_range(t, reply);
+    let last_text = last_reply_text(&t.messages[reply]).unwrap_or("");
+    let tid = crate::media::turn::turn_id(t, reply);
+    let media = crate::media::turn::turn_gallery_media(tid, &t.messages[range], last_text, &cfg, s.timeline_detail())?;
+    crate::media::gallery::turn_gallery(s, p, &t.session, &media, &cfg, crate::style::content_w().max(0.0))
 }
 
 /// Advances the active session's `Fades` state machine for `(tk, tail_state, shown, interrupted)`
@@ -242,6 +258,16 @@ pub(crate) fn grouped_live_thoughts<'a, S: TimelineHost>(
     is_thinking: bool,
     detail: &crate::detail::Detail,
 ) -> Option<crate::working::LiveThoughts<'a>> {
+    grouped_live_thoughts_indexed(s, t, turn_running, is_thinking, detail).map(|it| it.thoughts)
+}
+
+pub(super) fn grouped_live_thoughts_indexed<'a, S: TimelineHost>(
+    s: &S,
+    t: &'a Transcript,
+    turn_running: bool,
+    is_thinking: bool,
+    detail: &crate::detail::Detail,
+) -> Option<crate::working::IndexedLiveThoughts<'a>> {
     let session = t.session.as_str();
     if !turn_running
         || !is_thinking
@@ -251,7 +277,7 @@ pub(crate) fn grouped_live_thoughts<'a, S: TimelineHost>(
     {
         return None;
     }
-    crate::working::live_thoughts(&t.messages, detail, s.is_session_executing(session))
+    crate::working::live_thoughts_indexed(&t.messages, detail, s.is_session_executing(session))
 }
 
 /// Inline heading for a grouped `Thinking` status line when collapsed (`!thought_open`): the live
@@ -328,16 +354,17 @@ pub(super) fn turn_tail<S: TimelineHost>(s: &S, p: &Pal, t: &Transcript, row_key
     let footer = lane_footer(last_text, has_text, interrupted, sources.is_some());
     let delay_working_in = fades.is_some_and(|f| f.footer.is_visible_for(&tk) || f.interrupted.is_visible_for(&tk));
     let grouped_thinking = is_thinking && detail.placement(crate::detail::Category::Thinking) == crate::detail::Placement::Grouped;
-    let live_thought = grouped_live_thoughts(s, t, turn_running, is_thinking, &detail);
+    let live_thought = grouped_live_thoughts_indexed(s, t, turn_running, is_thinking, &detail);
+    let lt_ref = live_thought.as_ref().map(|it| &it.thoughts);
     let default_open = detail.expanded(crate::detail::Category::Thinking);
-    let thought_open = live_thought.as_ref().is_some_and(|lt| lt.has_details && crate::disclosure::is_open(s, &lt.key, default_open));
-    let thought_closing = live_thought.as_ref().is_some_and(|lt| lt.has_details && !thought_open && crate::disclosure::is_shutting(s, &lt.key));
-    let heading = grouped_thinking.then(|| thought_heading(s, session, live_thought.as_ref(), thought_open)).flatten();
+    let thought_open = lt_ref.is_some_and(|lt| lt.has_details && crate::disclosure::is_open(s, &lt.key, default_open));
+    let thought_closing = lt_ref.is_some_and(|lt| lt.has_details && !thought_open && crate::disclosure::is_shutting(s, &lt.key));
+    let heading = grouped_thinking.then(|| thought_heading(s, session, lt_ref, thought_open)).flatten();
     let thought_heading = heading.as_ref().map(|h| (format!("status-thought-{session}"), h.clone()));
     let thought_hold = format!("{row_key}/lane");
     // Collapse-only fallback for `sweeps_end`: skip walking reasoning text while shut or closing.
-    let thought_hint = live_thought.as_ref().filter(|_| thought_open).map_or(0.0, |lt| crate::style::thought_height_hint(&lt.parts));
-    let thought_toggle = live_thought.as_ref().filter(|lt| lt.has_details).map(|lt| ThoughtToggle {
+    let thought_hint = lt_ref.filter(|_| thought_open).map_or(0.0, |lt| crate::style::thought_height_hint(&lt.parts));
+    let thought_toggle = lt_ref.filter(|lt| lt.has_details).map(|lt| ThoughtToggle {
         key: lt.key.clone(),
         default_open,
         open: thought_open,
@@ -374,8 +401,17 @@ pub(super) fn turn_tail<S: TimelineHost>(s: &S, p: &Pal, t: &Transcript, row_key
     } else {
         (tail_extra + crate::working::LANE).max(footer)
     };
-    let thought_body = live_thought.as_ref().filter(|lt| lt.has_details && (thought_open || thought_closing)).map(|lt| {
-        crate::style::reasoning_body::<S>(p, &lt.key, default_open, row_key.to_owned(), thought_hold, thought_hint, &lt.parts, thought_closing, fade, -3.0)
+    let thought_body = live_thought.as_ref().filter(|it| it.thoughts.has_details && (thought_open || thought_closing)).map(|it| {
+        let lt = &it.thoughts;
+        let stream_meta: Vec<_> = lt
+            .parts
+            .iter()
+            .zip(&it.locs)
+            .map(|(part, &(mi, pi, msg_id))| {
+                super::row_build::reasoning_scan_and_meta(s, t, mi, pi, msg_id, row_key, part.body, part.streaming).1
+            })
+            .collect();
+        crate::style::reasoning_body::<S>(p, &lt.key, default_open, row_key.to_owned(), thought_hold, thought_hint, &lt.parts, &stream_meta, thought_closing, fade, -3.0)
     });
     let mut lane = el().w_full().h(lane_h)
         .frame_motion(INSTANT)
@@ -422,7 +458,7 @@ pub(super) fn turn_tail<S: TimelineHost>(s: &S, p: &Pal, t: &Transcript, row_key
             .child(tail)
             .pin(Some(0.0), Some(copy_y), Some(0.0), None);
         let lane = lane.child(combined);
-        return (wrap_tail(lane, None, plugin_footer), TailFold::Actions);
+        return (wrap_tail(lane, None, None, plugin_footer), TailFold::Actions);
     }
     let lane = match fades {
         Some(_) => lane.child(faded_interrupted(interrupted_tail(p, Vec::new(), false).pin(Some(0.0), Some(copy_y), Some(0.0), None), false).inert().a11y_hidden()),
@@ -440,8 +476,9 @@ pub(super) fn turn_tail<S: TimelineHost>(s: &S, p: &Pal, t: &Transcript, row_key
         .child(items_row)
         .pin(Some(0.0), Some(copy_y), Some(0.0), None);
     let wrapper = if shown { wrapper } else { wrapper.inert().a11y_hidden() };
+    let turn_media = if shown { reply.and_then(|i| render_turn_media(s, p, t, i)) } else { None };
     let lane = lane.child(footer_row(wrapper));
-    (wrap_tail(lane, thought_body, plugin_footer), tail_fold)
+    (wrap_tail(lane, thought_body, turn_media, plugin_footer), tail_fold)
 }
 
 /// How tall the footer a run's lane holds stands: none with no reply or interruption, else Copy
@@ -491,11 +528,13 @@ pub fn settled_tail<S: TimelineHost>(s: &S, p: &Pal, t: &Transcript, reply: Opti
     } else {
         Vec::new()
     };
+    let turn_media = if !interrupted { reply.and_then(|i| render_turn_media(s, p, t, i)) } else { None };
     col()
         .w_full()
         .hover_group_shared(settled_hover(hover_id))
         .hover_group_focus()
         .hover_motion(INSTANT, INSTANT)
+        .children(turn_media)
         // Under `lane`, as `turn_tail` holds it (`wrap_tail`), so sealing a run's tail into
         // this footer keeps the lane and its Copy row at rest with zero re-fade.
         .child(col().key("lane").w_full().frame_motion(INSTANT).child(footer))
@@ -699,8 +738,7 @@ fn status_row<S: TimelineHost>(s: &S, p: &Pal, session: &str, turn_key: &str, wo
             .hover_motion(crate::style::HOVER_FADE, crate::style::HOVER_FADE)
             .on_press(crate::disclosure::set_in_row::<S>(toggle.key, toggle.default_open, toggle.row, toggle.hold, toggle.hint));
     }
-    // The turn a launched prompt opens shows its lane once that prompt's bubble lands, as
-    // `Pending` does (`parts::pending_footer_row`).
+    // The turn a launched prompt opens shows its lane once that prompt's bubble lands.
     if let Some(f) = fades.filter(|_| landing && !reduced) {
         status = status.live_opacity(f.binding_pending());
     }

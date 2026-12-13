@@ -9,6 +9,7 @@
 //! answers each question with an error: the palette and Home then search what official's do
 //! (titles; Home's projects too), so they announce nothing.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use opencode_kit::model::{Project, SessionInfo, SharedStr, intern_directory};
@@ -76,7 +77,7 @@ pub struct Row {
 #[derive(Clone)]
 pub enum Shown {
     Nothing,
-    Rows(Arc<Vec<Row>>),
+    Rows(Arc<[Row]>),
     /// The profile has no search tables: message text isn't searched.
     Off,
 }
@@ -113,7 +114,7 @@ enum State {
     #[default]
     Idle,
     Asking { query: String, shown: Last },
-    Answered { query: String, rows: Arc<Vec<Row>>, coverage: Coverage },
+    Answered { query: String, rows: Arc<[Row]>, coverage: Coverage },
     Off { query: String },
 }
 
@@ -122,7 +123,7 @@ enum State {
 enum Last {
     #[default]
     Nothing,
-    Rows(Arc<Vec<Row>>, Coverage),
+    Rows(Arc<[Row]>, Coverage),
     Off,
 }
 
@@ -165,7 +166,7 @@ impl State {
                 Some(Effect::Ask(q))
             }
             (State::Asking { query, .. } | State::Answered { query, coverage: Coverage::Partial, .. }, Event::Landed { query: answered, rows: Ok((coverage, rows)) }) if answered == query => {
-                *self = State::Answered { query, rows: Arc::new(rows), coverage };
+                *self = State::Answered { query, rows: Arc::from(rows), coverage };
                 None
             }
             (State::Answered { query, coverage: Coverage::Partial, .. }, Event::Landed { query: answered, rows: Err(_) }) if answered == query => {
@@ -209,6 +210,8 @@ pub struct FullText {
     state: State,
     /// Answers from the storage thread, for the window's next poll.
     inbox: Arc<Mutex<Vec<Landed>>>,
+    /// Lock-free flag mirroring `!inbox.is_empty()` so idle checks avoid locking the inbox mutex.
+    has_inbox: Arc<AtomicBool>,
     #[cfg(not(target_arch = "wasm32"))]
     surface: opencode_storage::native::search::SearchSurface,
 }
@@ -238,6 +241,14 @@ impl Surfaces {
         self.get(which).state.shown()
     }
 
+    /// True when neither full-text surface has an active/answered query or queued reply to drain.
+    pub fn is_idle(&self) -> bool {
+        matches!(self.palette.state, State::Idle)
+            && matches!(self.home.state, State::Idle)
+            && !self.palette.has_inbox.load(Ordering::Acquire)
+            && !self.home.has_inbox.load(Ordering::Acquire)
+    }
+
     pub fn indexing_history(&self, which: Surface) -> bool {
         matches!(self.get(which).state, State::Answered { coverage: Coverage::Partial, .. } | State::Asking { shown: Last::Rows(_, Coverage::Partial), .. })
     }
@@ -252,10 +263,10 @@ impl Surfaces {
     /// Shows `rows` on `which` as the whole answer for `query`, as if storage had found them
     /// (stories and fixtures, which have no search tables).
     pub fn stage(&mut self, which: Surface, query: &str, rows: Vec<Row>) {
-        self.get_mut(which).state = State::Answered { query: query.to_owned(), rows: Arc::new(rows), coverage: Coverage::Complete };
+        self.get_mut(which).state = State::Answered { query: query.to_owned(), rows: Arc::from(rows), coverage: Coverage::Complete };
     }
 
-    pub fn row(&self, which: Surface, id: &str) -> Option<(Arc<Vec<Row>>, usize)> {
+    pub fn row(&self, which: Surface, id: &str) -> Option<(Arc<[Row]>, usize)> {
         let Shown::Rows(rows) = self.shown(which) else { return None };
         let at = rows.iter().position(|r| r.session == id)?;
         Some((rows, at))
@@ -291,7 +302,21 @@ fn plain(md: &str) -> String {
         out.push(' ');
     }
     let out = out.replace("**", "").replace("__", "").replace('`', "").replace('|', " ");
-    out.split_whitespace().collect::<Vec<_>>().join(" ")
+    collapse_ws(&out)
+}
+
+fn collapse_ws(s: &str) -> String {
+    let mut words = s.split_whitespace();
+    let Some(first) = words.next() else {
+        return String::new();
+    };
+    let mut out = String::with_capacity(s.len());
+    out.push_str(first);
+    for word in words {
+        out.push(' ');
+        out.push_str(word);
+    }
+    out
 }
 
 fn kind(stored: &str) -> Kind {
@@ -314,7 +339,7 @@ pub fn indexing_history(host: &dyn FulltextHost, which: Surface) -> bool {
 
 /// The query each surface searches now, empty while it searches nothing.
 fn fulltext_query(host: &dyn FulltextHost, which: Surface) -> String {
-    host.surface_query(which).split_whitespace().collect::<Vec<_>>().join(" ")
+    collapse_ws(host.surface_query(which))
 }
 
 /// Asks each surface's question when its query changed, and lands the answers: true when
@@ -323,7 +348,12 @@ pub fn poll_fulltext(host: &mut dyn FulltextHost) -> bool {
     let mut changed = false;
     for which in [Surface::Palette, Surface::Home] {
         let q = fulltext_query(host, which);
-        let landed = std::mem::take(&mut *host.fulltext().get(which).inbox.lock().unwrap_or_else(|e| e.into_inner()));
+        let landed = {
+            let ft = host.fulltext().get(which);
+            let mut guard = ft.inbox.lock().unwrap_or_else(|e| e.into_inner());
+            ft.has_inbox.store(false, Ordering::Release);
+            std::mem::take(&mut *guard)
+        };
         if let Some(Landed { query, hits }) = landed.into_iter().rev().find(|a| a.query == q) {
             let rows = hits.map(|(coverage, hits)| (coverage, fulltext_rank(host, which, &query, hits)));
             host.fulltext_mut().get_mut(which).state.step(Event::Landed { query, rows });
@@ -347,7 +377,8 @@ pub fn poll_fulltext(host: &mut dyn FulltextHost) -> bool {
 fn fulltext_ask(host: &dyn FulltextHost, which: Surface, query: String) {
     use opencode_storage::native::search::Scope;
     let ft = host.fulltext().get(which);
-    let (surface, inbox, wake) = (ft.surface.clone(), ft.inbox.clone(), host.waker());
+    let (surface, inbox, has_inbox, wake) =
+        (ft.surface.clone(), ft.inbox.clone(), ft.has_inbox.clone(), host.waker());
     let scope = Scope {
         server: Some(host.active_server_key().to_owned()),
         session: None,
@@ -378,7 +409,11 @@ fn fulltext_ask(host: &dyn FulltextHost, which: Surface, query: String) {
                     )
                 })
                 .map_err(|e| e.to_string());
-            inbox.lock().unwrap_or_else(|e| e.into_inner()).push(Landed { query: asked.clone(), hits });
+            {
+                let mut guard = inbox.lock().unwrap_or_else(|e| e.into_inner());
+                guard.push(Landed { query: asked.clone(), hits });
+                has_inbox.store(true, Ordering::Release);
+            }
             if let Some(w) = &wake {
                 w();
             }
@@ -481,6 +516,6 @@ pub fn found_message_in_rows(rows: &[Row], session: Option<&SessionInfo>, id: &s
 }
 
 /// The row for `id` among `which`'s full text rows.
-pub fn fulltext_row(host: &dyn FulltextHost, which: Surface, id: &str) -> Option<(Arc<Vec<Row>>, usize)> {
+pub fn fulltext_row(host: &dyn FulltextHost, which: Surface, id: &str) -> Option<(Arc<[Row]>, usize)> {
     host.fulltext().row(which, id)
 }

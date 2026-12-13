@@ -11,7 +11,7 @@ use opencode_kit::model::{self, Attachment, Message, Part};
 use rune::{El, FileDialogOptions, SurfaceFit, Tx, col, el, icon, row};
 
 use crate::TimelineHost;
-use crate::composer::attachments::{card, path_card, type_label};
+use crate::composer::attachments::{card, path_card, secret_card, type_label};
 use crate::images::{Fetched, OUTLINE_PHOTO, Strip, opens};
 use crate::palette::Pal;
 use crate::style::BUBBLE_MAX;
@@ -21,16 +21,23 @@ const THUMB: (f32, f32) = (132.0, 88.0);
 
 /// Whether prompt `id` has anything [`view`] draws.
 pub fn any(id: &str) -> bool {
-    !model::user_files(id).is_empty() || !opencode_kit::mention::user_path_attachments(id).is_empty()
+    !model::user_files(id).is_empty()
+        || !opencode_kit::mention::user_path_attachments(id).is_empty()
+        || !model::user_secrets(id).is_empty()
 }
 
 pub fn view<S: TimelineHost>(s: &S, p: &Pal, id: &str) -> Option<El> {
     let files = model::user_files(id);
     let refs = opencode_kit::mention::user_path_attachments(id);
-    if files.is_empty() && refs.is_empty() {
+    let secrets = model::user_secrets(id);
+    if files.is_empty() && refs.is_empty() && secrets.is_empty() {
         return None;
     }
     let mut items = row().key("attachments").w_frac(0.82).max_w(BUBBLE_MAX).gap(8.0).flex_wrap().justify_end().items_start();
+    // Attached write-only environment secrets show first (`message-content.tsx:539-548`).
+    for (i, sec) in secrets.iter().enumerate() {
+        items = items.child(secret_card(p, &sec.name, sec.scope, false).key(format!("secret-{i}")));
+    }
     // A file or folder named by path shows as its card, its path on hover; the server reads it.
     for (i, r) in refs.iter().enumerate() {
         items = items.child(path_card(p, r).key(format!("ref-{i}")).help(r.path.clone()));
@@ -159,6 +166,17 @@ pub(super) fn tool_images<S: TimelineHost>(s: &S, p: &Pal, messages: &[Message],
         Cow::Owned(combined)
     };
     let key = tools.first().map_or_else(|| "tool-images".to_owned(), |id| format!("tool-images-{id}"));
-    crate::images::gallery(s, p, &key, &files, false, 0.0, None)
+    let cfg = crate::media::Config::read(s.transcript_media(), s.knobs());
+    let named = if cfg.enabled && cfg.dedupe == crate::media::Dedupe::Reply {
+        crate::media::turn::turn_media(messages, "", &[])
+    } else {
+        Vec::new()
+    };
+    let promoted = if cfg.enabled && cfg.strip == crate::media::Strip::Named {
+        if !named.is_empty() { named.clone() } else { crate::media::turn::turn_media(messages, "", &[]) }
+    } else {
+        Vec::new()
+    };
+    crate::media::tools::gallery_for_tool(s, p, &key, &files, &named, &promoted, cfg.strip)
         .map_or_else(col, |g| g.pt(super::rhythm::S - super::rhythm::LINE_INSET))
 }

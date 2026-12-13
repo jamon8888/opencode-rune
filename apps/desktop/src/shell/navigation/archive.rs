@@ -35,7 +35,7 @@ pub fn auto_archive_candidates(
     let cutoff = now_ms.saturating_sub(days.saturating_mul(DAY_MS));
     let mut children: HashMap<String, Vec<usize>> = HashMap::new();
     for (i, s) in sessions.iter().enumerate() {
-        if let Some(pid) = &s.parent_id {
+        if let Some(pid) = s.parent_id.as_deref() {
             children.entry(nav_key(&s.server, pid)).or_default().push(i);
         }
     }
@@ -45,21 +45,21 @@ pub fn auto_archive_candidates(
             continue;
         }
         let mut stack = vec![idx];
-        let mut seen = HashSet::new();
+        let mut seen: HashSet<&str> = HashSet::new();
         let mut eligible = true;
         while let Some(cur) = stack.pop() {
             let s = &sessions[cur];
-            if !seen.insert(s.key.clone()) {
+            if !seen.insert(&s.key) {
                 continue;
             }
             if s.activity >= cutoff
                 || matches!(s.status, Status::Approval | Status::Question | Status::Working)
-                || keep.contains(&s.key)
+                || keep.contains(&*s.key)
             {
                 eligible = false;
                 break;
             }
-            if let Some(kids) = children.get(&s.key) {
+            if let Some(kids) = children.get(&*s.key) {
                 stack.extend(kids.iter().copied());
             }
         }
@@ -88,9 +88,13 @@ pub fn next_after_removal(view: &ListView, uid: &str) -> Option<String> {
         .or_else(|| idx.checked_sub(1).and_then(|i| view.order.get(i).cloned()))
 }
 
-/// If `uid` is the currently selected row, moves selection to the next surviving row first.
+/// If `uid` (or one of its subagent descendants) is the currently selected row, moves selection
+/// to the next surviving row first.
 pub fn select_next_if_current(s: &mut App, uid: &str, tx: &mut Tx) {
-    if s.nav_current().as_deref() != Some(uid) {
+    let is_current = s.nav_current().as_deref() == Some(uid)
+        || matches!(&*s.route, crate::Route::Session { server, id }
+            if !s.settings_open() && s.ancestors(id).any(|anc| crate::tabs::session_uid(server, anc) == uid));
+    if !is_current {
         return;
     }
     let (_, view) = super::cached_view(s);

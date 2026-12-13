@@ -4,7 +4,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use crate::compress::StepOutcome;
@@ -61,9 +61,11 @@ pub struct VtCore {
     pub(crate) pwd: String,
     pub(crate) has_selection: bool,
     pub(crate) snapshot_dirty: SnapshotDirty,
-    pub(crate) row_cache: HashMap<u128, Arc<TerminalRow>>,
+    pub(crate) row_cache: rune_core::HashMap<u128, Arc<TerminalRow>>,
     pub(crate) row_lru: VecDeque<u128>,
     pub(crate) last_viewport_rows: Vec<Arc<TerminalRow>>,
+    /// Reusable UTF-8 spill buffer for multi-codepoint grapheme clusters (> 15 B).
+    pub(crate) grapheme_overflow: Vec<u8>,
     /// Finished commands, from the shell's OSC 133 marks (`marks.rs`).
     pub(crate) marks: crate::marks::Marks,
     /// Configured scrollback target in physical lines (`TerminalConfig::scrollback_lines`).
@@ -106,9 +108,10 @@ impl VtCore {
             pwd: String::new(),
             has_selection: false,
             snapshot_dirty: SnapshotDirty::Dirty,
-            row_cache: HashMap::new(),
+            row_cache: rune_core::HashMap::default(),
             row_lru: VecDeque::new(),
             last_viewport_rows: Vec::new(),
+            grapheme_overflow: Vec::new(),
             marks: Default::default(),
             scrollback_lines,
             scrollback_max_bytes: max_bytes,
@@ -176,6 +179,8 @@ impl VtCore {
     }
 
     /// The emulator's id for the row the cursor is on, while it's in view.
+    #[cold]
+    #[inline(never)]
     fn cursor_row_id(&mut self) -> Option<u128> {
         let mut frame = self.render.update(&self.term);
         let cursor = frame.cursor();
@@ -194,19 +199,31 @@ impl VtCore {
         None
     }
 
+    #[inline]
     fn feed_vt(&mut self, bytes: &[u8]) {
         if bytes.is_empty() {
             return;
         }
         self.term.vt_write(bytes);
         self.snapshot_dirty = SnapshotDirty::Dirty;
-        if std::mem::take(&mut self.cb_mut().title_dirty) {
+        let cb = self.cb_mut();
+        let title_dirty = std::mem::take(&mut cb.title_dirty);
+        let pwd_dirty = std::mem::take(&mut cb.pwd_dirty);
+        if title_dirty || pwd_dirty {
+            self.sync_dirty_strings_cold(title_dirty, pwd_dirty);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn sync_dirty_strings_cold(&mut self, title_dirty: bool, pwd_dirty: bool) {
+        if title_dirty {
             self.title = self.term.query_string(TerminalString::Title);
             self.cache_bytes_dirty = true;
             let title = self.title.clone();
             self.cb_mut().events.push(VtEvent::TitleChanged(title));
         }
-        if std::mem::take(&mut self.cb_mut().pwd_dirty) {
+        if pwd_dirty {
             self.pwd = self.term.query_string(TerminalString::Pwd);
             self.cache_bytes_dirty = true;
             let pwd = self.pwd.clone();
@@ -279,6 +296,10 @@ impl VtCore {
             self.row_lru.clear();
             self.row_lru.shrink_to(0);
         }
+        if !self.grapheme_overflow.is_empty() || self.grapheme_overflow.capacity() > 0 {
+            self.grapheme_overflow.clear();
+            self.grapheme_overflow.shrink_to(0);
+        }
         self.cache_bytes_dirty = true;
     }
 
@@ -301,11 +322,13 @@ impl VtCore {
                 .saturating_mul(std::mem::size_of::<(u128, Arc<TerminalRow>)>() + 8),
         );
         total = total.saturating_add(self.row_lru.capacity().saturating_mul(std::mem::size_of::<u128>()));
-        total = total.saturating_add(
-            self.last_viewport_rows
-                .capacity()
-                .saturating_mul(std::mem::size_of::<Arc<TerminalRow>>()),
-        );
+        total = total
+            .saturating_add(
+                self.last_viewport_rows
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<Arc<TerminalRow>>()),
+            )
+            .saturating_add(self.grapheme_overflow.capacity());
         for row in self.row_cache.values() {
             if !self.last_viewport_rows.iter().any(|v| Arc::ptr_eq(v, row)) {
                 total = total.saturating_add(row.estimated_bytes());

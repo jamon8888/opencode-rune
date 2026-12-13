@@ -54,11 +54,6 @@ impl ModelInputs {
     }
 
     #[inline]
-    pub const fn supports_text(self) -> bool {
-        self.0 & Self::TEXT != 0
-    }
-
-    #[inline]
     pub const fn supports_image(self) -> bool {
         self.0 & Self::IMAGE != 0
     }
@@ -66,16 +61,6 @@ impl ModelInputs {
     #[inline]
     pub const fn supports_pdf(self) -> bool {
         self.0 & Self::PDF != 0
-    }
-
-    #[inline]
-    pub const fn supports_audio(self) -> bool {
-        self.0 & Self::AUDIO != 0
-    }
-
-    #[inline]
-    pub const fn supports_video(self) -> bool {
-        self.0 & Self::VIDEO != 0
     }
 
     /// Returns whether `kind` is enabled in this bitmask.
@@ -184,6 +169,25 @@ pub struct Model {
     /// bitmask, and whether it calls tools: the flyout's summary under its efforts (`details.tsx:32-43`).
     pub inputs: ModelInputs,
     pub tools: bool,
+    /// True when this entry is another catalog model served faster or slower (`experimental.speed`),
+    /// so model lists and settings show the base model once instead of listing speeds separately.
+    pub is_speed: bool,
+}
+
+/// A model that is another model (`base`) served faster or slower (`experimental.speed`, `opencode#69456`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ModelSpeed {
+    pub base: String,
+    pub id: String,
+    pub faster: bool,
+}
+
+/// A temporary discount on a model (`experimental.promotion`, `opencode#69456`): `factor` is the
+/// share of the regular price (0 is free), valid through `until` (`YYYY-MM-DD`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ModelPromotion {
+    pub factor: f64,
+    pub until: String,
 }
 
 impl Model {
@@ -192,12 +196,6 @@ impl Model {
     #[inline]
     pub const fn inputs_from_flags(text: bool, image: bool, pdf: bool, audio: bool, video: bool) -> ModelInputs {
         ModelInputs::from_flags(text, image, pdf, audio, video)
-    }
-
-    /// Packs a variant list into a thin, shareable [`ModelVariants`] handle.
-    #[inline]
-    pub fn pack_variants(variants: Vec<String>) -> ModelVariants {
-        ModelVariants::from_vec(variants)
     }
 
     /// Reuses an existing shared variant slice from `pool` when `variants` matches one already interned.
